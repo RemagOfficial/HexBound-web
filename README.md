@@ -9,6 +9,8 @@ Hexbound is a browser-based, high-performance strategy game and simulation engin
     *   **Standard**: Classic hex-grid setup with a fixed board size.
     *   **Battle Royale**: A high-stakes survival mode where the board shrinks toward the center until only a final "safe zone" remains.
     *   **Expanding Board (Experimental)**: A survival-mode where the map grows radially over time until it reaches a massive scale, followed by environmental decay.
+    *   **5D Multiverse**: A temporal strategy mode where 7-rolls can branch the timeline into parallel boards. Win by holding a majority of the timelines across the multiverse.
+    *   **Combo** *(solo only)*: Fuse several modes into one run — e.g. **5D + Battle Royale** or **5D + Expanding Board**. (Battle Royale and Expanding cannot be combined.)
 3.  Configure your session in the **Setup Menu**:
     *   **AI Opponents**: Play with up to 37 AI players (38 players total).
     *   **Board Size**: Small (7 hexes), Standard (19 hexes), Large (37 hexes), Extra Large (61 hexes), Colossal (91 hexes), or **Hell (1141 hexes)**.
@@ -72,6 +74,40 @@ For both singleplayer and multiplayer matches, a **Desertification Trend Graph**
 ### 5. Setup & Settings
 *   **Expansion Frequency**: How often the board grows radially (default 2 rotations).
 *   **Hazard Sliders**: Customize the **New Hex Desert Chance** (probability a new hex is a desert) and **Tile Decay (Wither) Chance** (probability an existing hex turns into a desert).
+
+## 🌌 5D Multiverse (Temporal Strategy)
+
+The most advanced mode in HexBound, where time itself is part of the board. Every 7-roll risks fracturing reality into parallel timelines you must play and conquer at once.
+
+### 1. Branching Timelines
+When a **7** is rolled, the robber still moves and steals as normal, but instead of forcing hand discards the timeline may **fracture**: a perfect clone of the current board branches off and runs in parallel. Whether it splits is governed by the configurable **Fracture Chance** slider (20–100%), so a 7 can either echo harmlessly or spawn a whole new board. Both timelines then continue side by side and every player acts on each.
+
+### 2. Per-Board Dice
+Each timeline rolls **its own dice** independently during your sub-turn on that board — the *turn* is global (every player acts on every live board in lockstep before the clock advances), but the numbers are not. So on the same turn one board may roll an 8 and pay out resources while a parallel board rolls a 4, making each timeline diverge with its own luck and economy.
+
+### 3. Development Cards Are Offline
+The 5D meta layer overrides the base game: **development cards are disabled** and a 7 never triggers hand discards. Survival is about board control across the multiverse, not card luck.
+
+### 4. Victory Condition (Greater Majority)
+Victory points are tracked per board. Whenever a player reaches the target score on a board, that timeline **crystallizes (freezes)** in their name. The Multiverse is conquered by the first player to hold a **strict majority of all timelines** (`floor(N/2)+1`). Because it counts against the total number of timelines, every fracture you let happen raises the bar — you must control the board count, not just win a few races.
+
+### 5. Unified Multiverse View
+5D uses a single **timeline-tree view** rather than a separate per-board screen. Every past turn is a node on its branch (a full board preview once you zoom in), live boards are ringed so the active ones stay findable at any zoom, and **curved connectors** show exactly where reality forked. Click a node to focus and take control of that board.
+*   **Temporal Portals / Cross-Dimension Strikes**: When moving a robber you can send it through a portal into another active board — and at higher AI difficulty, bots launch **cross-dimension strikes** that fracture a rival timeline outright.
+
+### 6. Setup & Constraints
+*   **Scale**: 5D honours the **Board Size** selector (any radius) and the full player-count range; larger boards simply branch into more (bigger) clones.
+*   **Timeline Count**: Effectively uncapped — the tree grows as far as your fracture rolls take it, with the oldest turns collapsed into compact summary badges to protect memory.
+
+## 🔀 Combo Modes (5D + Battle Royale / Expanding) [NEW]
+
+Select **Combo** in the solo game-mode menu, then tick any mix of **5D Multiverse**, **Battle Royale** and **Expanding Board** to fuse their rules into a single run (solo only).
+
+*   **5D + Battle Royale**: Every timeline shrinks toward the centre on the BR schedule. A board crystallizes when a survivor seizes the shrunken core (or is the last one standing), and that frozen timeline then counts toward the multiverse majority.
+*   **5D + Expanding Board**: Each timeline grows radially on its own schedule while the tree fractures. Past boards are drawn at their true, smaller historical size — only the live board has grown.
+*   **5D owns the rulebook**: Wherever the modes disagree, the 5D meta layer wins — no forced 7 discards and development cards stay disabled — while the wrapped mode's board lifecycle (shrink/grow) still runs on every timeline.
+*   **Battle Royale ⚔ Expanding are mutually exclusive**: Shrinking and growing are opposite forces that would cancel each other out, so the menu refuses to let you tick both at once.
+
 
 ## 📊 Vault of Records (Stats Tracking)
 
@@ -162,12 +198,19 @@ HexBound supports **Real-Time Multiplayer** across different browsers using Goog
 
 ## 🛠 Technical Overview
 
-*   **Monolithic Engine**: The core game logic and canvas rendering have been consolidated into a single, high-performance `main.js` file to support `file://` execution without CORS issues.
+*   **Classic-Script Engine (no bundler)**: The core game logic and canvas rendering live in a single high-performance `main.js`, loaded as a plain `<script>` (no ES modules) so the game runs straight from `file://` and static hosting without a build step. The 5D Multiverse engine is a sibling classic script, `logic/fifthDimension.js`, that shares global scope with `main.js`.
 *   **Core Backend**: Firebase Firestore for real-time state synchronization.
 *   **Language**: Vanilla JavaScript (ES6+), HTML5 Canvas, CSS Flexbox/Grid.
 *   **Coordinates**: Axial $(q, r)$ math for grid operations.
-*   **Rendering**: Camera system supporting infinite panning and 0.3x to 3.0x zoom.
+*   **Rendering**: Camera system supporting infinite panning and 0.3x to 3.0x zoom; the 5D unified view renders every timeline board through the same shared renderer at a per-node scale.
 *   **Scaling**: Responsive scaling logic that adjusts the HUD and interaction thresholds for mobile vs. desktop viewports.
+
+## 🚀 Hosting & Local Development
+
+*   **GitHub Pages (how the game is served)**: The repo is hosted directly from the repository root, so **only the files the page loads are committed** — `index.html`, `main.js`, `firebase-config.js`, `logic/`, `assets/` and `README.md`. Everything else (dependencies, the test harness, dev tooling) is listed in `.gitignore` and stays out of the published site.
+*   **Required runtime files**: `index.html` loads `firebase-config.js`, `logic/fifthDimension.js` and `main.js` in that order — do not move or gitignore any of them or the game will 404 on load.
+*   **Run locally**: `npm install` then `npm start` serves the game at `http://localhost:8080` (via `http-server`), or simply open `index.html` directly.
+*   **Headless test gate**: `npm run test:5d` (or `node tests/sim5d.js`) runs the deterministic 5D/combo simulation suite. The `tests/` folder is dev-only and intentionally not published.
 
 ---
 *Created with focus on clean logic and modular design.*

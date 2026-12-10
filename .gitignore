@@ -1,0 +1,32 @@
+# ------------------------------------------------------------------
+# HexBound — GitHub Pages deploy manifest
+# The playable site is served straight from this repo root, so we only
+# want the files the page actually loads to be committed:
+#   index.html, main.js, firebase-config.js, logic/, assets/, README.md
+# Everything below is local development tooling that the page does NOT
+# need, so it is kept out of the repo (and out of the Pages build).
+# ------------------------------------------------------------------
+
+# Dependencies — huge, never served, install locally with `npm install`
+node_modules/
+
+# Local dev/test tooling config (http-server + headless sim gate)
+package.json
+package-lock.json
+
+# Headless test harness (dev-only, not part of the playable page)
+tests/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# Logs / temp
+*.log
+npm-debug.log*
+tmp/
+.tmp/

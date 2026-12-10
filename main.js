@@ -4,6 +4,7 @@
  */
 
 // --- CONSTANTS ---
+const EMPTY_EDGES = [];          // shared immutable result for a vertex with no edges
 const HEX_TYPES = {
   WOOD: { name: 'Wood', color: '#228B22' },
   BRICK: { name: 'Brick', color: '#B22222' },
@@ -31,9 +32,68 @@ const DEV_CARD_TYPES = {
   VP: { name: 'Victory Point', desc: 'Adds 1 to your victory points.' }
 };
 
+// --- GAME MODE COMBINATION HELPERS ---
+// gameMode is a single string so it survives serialization (GameState.toJSON / split clones)
+// unchanged. A combo is the active mode tokens joined with ' + ', e.g.
+//   '5D Multiverse + Battle Royale'  or  '5D Multiverse + Expanding Board (Experimental)'.
+// Single modes remain exactly their legacy literals, so hasMode() is a drop-in for the old
+// `=== 'X'` checks while also matching inside composites. Battle Royale and Expanding Board are
+// mutually exclusive (shrink vs grow), so they never appear in the same composite.
+const MODE = { D5: '5D Multiverse', BR: 'Battle Royale', EXP: 'Expanding Board (Experimental)', STD: 'Standard' };
+function hasMode(gm, token) { return !!gm && gm.split(' + ').indexOf(token) !== -1; }
+function is5DMode(gm) { return hasMode(gm, MODE.D5); }
+function isBRMode(gm) { return hasMode(gm, MODE.BR); }
+function isExpMode(gm) { return hasMode(gm, MODE.EXP); }
+
 // --- STATISTICS ---
 const STATS_KEY = "hexbound_global_stats";
 const DEFAULT_SECTION = { games: 0, wins: 0, losses: 0, turns: 0, vp: 0, settlements: 0, cities: 0, roads: 0, devCards: 0 };
+
+// --- HELPERS: HIDDEN KEY SEQUENCES ---
+let menuInputBuffer = "";
+window.addEventListener('keydown', (e) => {
+    // Only track if menu is visible
+    if (menuOverlay.style.display === 'none') return;
+    
+    // Append character if it's a letter
+    if (e.key.length === 1 && /[a-zA-Z]/.test(e.key)) {
+        menuInputBuffer += e.key.toLowerCase();
+        if (menuInputBuffer.length > 20) menuInputBuffer = menuInputBuffer.slice(-20);
+        
+        if (menuInputBuffer.endsWith("multiverse")) {
+            menuInputBuffer = ""; 
+            showToast("🌌 Temporal Rift Detected... Launching 5D Multiverse.", "info");
+            
+            // Standard 5D settings override
+            const config = {
+                aiCount: 3,
+                gameMode: '5D Multiverse',
+                expansionInterval: '2',
+                desertNewChance: 0.1,
+                desertDecayChance: 0.2,
+                brShrinkInterval: 3,
+                brGraceRotations: 5,
+                brDiscardLimit: 16,
+                boardRadius: 2,
+                winPoints: 10,
+                splitChance: 50,
+                robberChaos: 25,
+                friendlyRobber: false,
+                multiRobber: false,
+                aiDifficulty: 'Skilled',
+                onlyBots: false
+            };
+
+            const myName = document.getElementById('playerNameSolo')?.value.trim() || "Chronos";
+            gameSync.isMultiplayer = false; 
+            gameSync.isHost = true;
+            gameSync.matchId = null;
+
+            resetGame(config);
+        }
+    }
+});
+
 const DEFAULT_STATS = {
     total: { ...DEFAULT_SECTION },
     standard: { ...DEFAULT_SECTION },
@@ -84,12 +144,14 @@ function recordGameResult(gs) {
     if (!p || p.isBot) return;
 
     const stats = loadStats();
-    const isExpanding = (gs.gameMode === 'Expanding Board (Experimental)');
-    const isBR = (gs.gameMode === 'Battle Royale');
+    const isExpanding = isExpMode(gs.gameMode);
+    const isBR = isBRMode(gs.gameMode);
+    const is5D = is5DMode(gs.gameMode);
     
     let modeKey = 'standard';
     if (isExpanding) modeKey = 'expanding';
     else if (isBR) modeKey = 'battleRoyale';
+    else if (is5D) modeKey = 'standard'; // Group with standard for now or add 5d key
 
     const connectionKey = gameSync.isMultiplayer ? 'multiplayer' : 'singleplayer';
 
@@ -177,6 +239,8 @@ class Board {
     this.ports = new Map();
     this.radius = radius;
     this.hexSize = 50;
+    this._vAdj = null;      // vertex -> Edge[] cache (built lazily in getEdgesOfVertex)
+    this._vAdjCount = -1;
     this.generateBoard();
     this.generatePorts();
   }
@@ -264,6 +328,8 @@ class Board {
     this.vertices.clear();
     this.edges.clear();
     this.ports.clear();
+    this._vAdj = null;   // topology rebuilt; drop any cached adjacency so Edge refs are fresh
+    this._vAdjCount = -1;
 
     const allKeys = [];
     for (let q = -this.radius; q <= this.radius; q++) {
@@ -382,9 +448,21 @@ class Board {
   getVertex(id) { return this.vertices.get(id); }
   getEdge(id) { return this.edges.get(id); }
   getEdgesOfVertex(vKey) {
-    const res = [];
-    this.edges.forEach(e => { if (e.v1 === vKey || e.v2 === vKey) res.push(e); });
-    return res;
+    // Adjacency is derived once from the edge set and cached, so per-vertex lookups are O(deg)
+    // instead of O(E). The board is a highlight hot-path: the renderer calls canPlaceSettlement /
+    // canPlaceRoad for EVERY vertex/edge each frame, so an O(E) scan here was O(V*E) per frame —
+    // the source of the big-board lag. Rebuilt only when the edge set changes (expanding board).
+    if (!this._vAdj || this._vAdjCount !== this.edges.size) {
+      this._vAdj = new Map();
+      this.edges.forEach(e => {
+        if (!this._vAdj.has(e.v1)) this._vAdj.set(e.v1, []);
+        if (!this._vAdj.has(e.v2)) this._vAdj.set(e.v2, []);
+        this._vAdj.get(e.v1).push(e);
+        this._vAdj.get(e.v2).push(e);
+      });
+      this._vAdjCount = this.edges.size;
+    }
+    return this._vAdj.get(vKey) || EMPTY_EDGES;
   }
 
   generatePorts() {
@@ -444,6 +522,7 @@ class Player {
   toJSON() {
     return {
       id: this.id, name: this.name, color: this.color,
+      isBot: !!this.isBot,
       resources: this.resources,
       settlements: this.settlements, cities: this.cities, roads: this.roads,
       totalSettlementsBuilt: this.totalSettlementsBuilt || 0,
@@ -477,14 +556,16 @@ class Player {
         }));
     }
 
-    if (gameSync.isHost) {
+    if (gameSync.isMultiplayer) {
+      if (gameSync.isHost) {
         // Host restores bot state locally based on name prefix (AI/Bot)
         // If a human guest replaces a bot, their name won't match, so isBot becomes false.
         this.isBot = (this.name && (this.name.startsWith("AI ") || this.name.startsWith("Bot "))) ? true : false;
         // If it was already a bot and name didn't change, we keep it true.
-    } else {
+      } else {
         // Guests treat everyone as human.
         this.isBot = false;
+      }
     }
   }
 
@@ -515,7 +596,7 @@ class Rules {
     if (!v || v.ownerId !== null) return false;
     
     // Battle Royale: Initial placements restricted to outer 4 rings
-    if (gameMode === 'Battle Royale' && phase === 'INITIAL') {
+    if (isBRMode(gameMode) && phase === 'INITIAL') {
         if (!board.isVertexInOuterRings(vKey, 4)) return false;
     }
 
@@ -531,7 +612,7 @@ class Rules {
     if (!e || e.ownerId !== null) return false;
 
     // Battle Royale: Initial roads restricted to outer rings too
-    if (gameMode === 'Battle Royale' && phase === 'INITIAL') {
+    if (isBRMode(gameMode) && phase === 'INITIAL') {
         if (!board.isVertexInOuterRings(e.v1, 4) && !board.isVertexInOuterRings(e.v2, 4)) return false;
     }
 
@@ -541,6 +622,72 @@ class Rules {
 }
 
 // --- LOGIC: GAMESTATE ---
+
+// Scores every legal robber destination on a board and returns the best { hexId, score }.
+// Used by a bot's local robber move AND by a cross-dimension strike (which runs it on the
+// RECEIVING board). Skips desert / already-occupied hexes, respects friendlyRobber, and when
+// `focusPlayerId` is given it weights that rival's buildings so the strike hurts them most.
+function aiRobberTargetFor(gs, focusPlayerId = null) {
+    if (!gs || !gs.board) return { hexId: null, score: 0 };
+    const hexKeys = Array.from(gs.board.hexes.keys()).filter(k => !gs.robberHexIds.includes(k));
+    let bestHex = null, maxScore = -1;
+    for (const key of hexKeys) {
+        const h = gs.board.hexes.get(key);
+        if (!h || h.terrain === HEX_TYPES.DESERT) continue;
+        if (gs.friendlyRobber) {
+            const protectedP = h.vertices.some(vk => {
+                const v = gs.board.getVertex(vk);
+                return v && v.ownerId !== null && v.ownerId !== gs.currentPlayerIdx &&
+                       gs.players[v.ownerId] && gs.players[v.ownerId].victoryPoints <= 2;
+            });
+            if (protectedP) continue;
+        }
+        let hexScore = 0;
+        h.vertices.forEach(vk => {
+            const v = gs.board.getVertex(vk);
+            if (!v || v.ownerId === null) return;
+            const val = v.isCity ? 2 : 1;
+            if (focusPlayerId != null) {
+                if (v.ownerId === focusPlayerId) hexScore += val * 3;
+                else if (v.ownerId !== gs.currentPlayerIdx) hexScore += val;
+            } else if (v.ownerId !== gs.currentPlayerIdx) {
+                hexScore += val;
+            }
+        });
+        if (hexScore > maxScore) { maxScore = hexScore; bestHex = key; }
+    }
+    if (bestHex == null) {
+        const safe = hexKeys.filter(k => {
+            if (!gs.friendlyRobber) return true;
+            const h = gs.board.hexes.get(k);
+            return !h.vertices.some(vk => {
+                const v = gs.board.getVertex(vk);
+                return v && v.ownerId !== null && v.ownerId !== gs.currentPlayerIdx &&
+                       gs.players[v.ownerId] && gs.players[v.ownerId].victoryPoints <= 2;
+            });
+        });
+        const pool = safe.length ? safe : hexKeys;
+        bestHex = pool.length ? pool[Math.floor(Math.random() * pool.length)] : null;
+        maxScore = 0;
+    }
+    return { hexId: bestHex, score: Math.max(0, maxScore) };
+}
+
+// Convenience wrapper passed into multiverse.botRobberStrike as the destination-hex picker.
+function aiBestRobberHex(gs, focusPlayerId = null) { return aiRobberTargetFor(gs, focusPlayerId).hexId; }
+
+// Per-tier cross-dimension robber behaviour: how often a bot sends the robber off its own board
+// (chance %), and how many top live candidates it weighs when choosing where (pick: 1 = always the
+// sharpest choice; more = sloppier). Reaching BACK in time is NOT a per-tier roll any more — it is
+// the separate "Robber Chaos" setting (mv.robberChaos): a random past TURN, then the best board on it.
+const ROBBER_STRIKE_PROFILE = {
+    'Beginner':          { chance: 0,   pick: 99 },
+    'Normal':            { chance: 20,  pick: 6  },
+    'Skilled':           { chance: 45,  pick: 4  },
+    'Master':            { chance: 75,  pick: 2  },
+    'Multiverse Master': { chance: 100, pick: 1  }
+};
+
 class GameState {
   constructor(board, players, targetScore = 10, friendlyRobber = false, aiDifficulty = 'Normal', multiRobber = false, gameMode = 'Standard', expansionInterval = '2', desertNewChance = 0.1, desertDecayChance = 0.2, brShrinkInterval = 3, brGraceRotations = 5, brDiscardLimit = 16) {
     this.board = board; this.players = players; this.currentPlayerIdx = 0;
@@ -588,13 +735,13 @@ class GameState {
 
     // Track desert percentage history for victory graph
     this.desertHistory = [];
-    if (this.gameMode === 'Expanding Board (Experimental)') {
+    if (isExpMode(this.gameMode)) {
         const hexes = Array.from(this.board.hexes.values());
         const desertCount = hexes.filter(h => h.terrain === HEX_TYPES.DESERT).length;
         this.desertHistory.push(Math.round((desertCount / hexes.length) * 100));
     }
 
-    if (this.gameMode === 'Expanding Board (Experimental)') {
+    if (isExpMode(this.gameMode)) {
         this.nextExpansionRotations = this.calculateNextExpansion();
     }
     
@@ -636,7 +783,7 @@ class GameState {
     this.largestArmySize = 2; // Need 3 to take it
     
     this.log(`Initial Phase: Goal is ${targetScore} Points (${aiDifficulty} AI)`);
-    if (this.gameMode === 'Expanding Board (Experimental)') {
+    if (isExpMode(this.gameMode)) {
         this.log(`Mode: Expanding Board (Every ${this.expansionInterval === 'Random' ? 'Random' : this.expansionInterval} rotations)`);
     }
   }
@@ -649,6 +796,90 @@ class GameState {
           return this.rotations + weights[Math.floor(Math.random() * weights.length)];
       }
       return this.rotations + parseInt(this.expansionInterval);
+  }
+
+  // In 5D the MultiverseManager owns the clock and never calls nextTurn(), so the inner mode's
+  // board lifecycle (Battle Royale shrink / Expanding grow) would be skipped. The manager calls
+  // this once per full rotation, after incrementing gs.rotations, to run exactly the same
+  // passedZero block that nextTurn() would have, then re-evaluate eliminations + victory.
+  onMultiverseRotation() {
+      if (isExpMode(this.gameMode) && this.rotations >= this.nextExpansionRotations && this.rotations > 0) {
+          this.expandBoard();
+          this.nextExpansionRotations = this.calculateNextExpansion();
+      }
+      if (isBRMode(this.gameMode) && this.rotations > parseInt(this.brGraceRotations)) {
+          const rotationsInBR = this.rotations - parseInt(this.brGraceRotations);
+          if (rotationsInBR % parseInt(this.brShrinkInterval) === 0) this.shrinkBoard();
+      }
+      if (isExpMode(this.gameMode)) {
+          const hexes = Array.from(this.board.hexes.values());
+          const desertCount = hexes.filter(h => h.terrain === HEX_TYPES.DESERT).length;
+          this.desertHistory.push(Math.round((desertCount / hexes.length) * 100));
+      }
+      this.players.forEach(p => p.calculateVP(this.longestRoadHolderId, this.largestArmyHolderId));
+      if ((isExpMode(this.gameMode) || isBRMode(this.gameMode)) && this.phase === 'PLAY') {
+          this.checkEliminations();
+      }
+      this.checkWinner();
+  }
+
+  aiTurn() {
+    if (gameSync.isMultiplayer && !gameSync.isHost) return;
+    
+    // If we've already rolled (e.g. from a global sync in 5D), transition to continue turn
+    if (this.hasRolled) {
+        this.aiContinueTurn();
+        return;
+    }
+    if (this.winner || !this.currentPlayer.isBot) return;
+    
+    this.rollDice();
+    if (gameSync.isMultiplayer && gameSync.isHost) gameSync.update(this, true);
+    
+    // Check if we need to discard or move robber (rollDice handles it, but we might need to wait)
+    let delay = 1500;
+    if (this.dice[0] + this.dice[1] === 7) delay = 2500; // Reduced delay as 5D handles branching separately
+
+    const token = this.turnToken;
+    setTimeout(() => { if (token === this.turnToken) this.aiContinueTurn(); }, delay);
+  }
+
+  aiContinueTurn() {
+    if (gameSync.isMultiplayer && !gameSync.isHost) return;
+    // Basic turn safety
+    if (this.winner || !this.currentPlayer.isBot || this.phase !== 'PLAY') return;
+
+    // Wait if we are still resolving a 7-roll (discards or robber movement)
+    if (this.waitingForDiscards.length > 0 || this.movingRobber || this.waitingToPickVictim) {
+        const token = this.turnToken;
+        setTimeout(() => { if (token === this.turnToken) this.aiContinueTurn(); }, 1000);
+        return;
+    }
+
+    this.aiPlay();
+    
+    // Check if we just proposed a trade to a human player
+    const isWaitingOnHumanTrade = this.activeTrade && !this.players[this.activeTrade.targetId].isBot;
+
+    if (!isWaitingOnHumanTrade && !this.waitingToPickVictim && !this.movingRobber) {
+        // End turn after small delay
+        const token = this.turnToken;
+        setTimeout(() => { 
+            // FINAL SAFETY CHECK: Ensure nothing happened while we were waiting (like a trade or a robber phase)
+            if (token === this.turnToken && !this.activeTrade && !this.waitingToPickVictim && !this.movingRobber) {
+                if (is5DMode(this.gameMode) && typeof multiverse !== 'undefined' && multiverse) {
+                    // In 5D the global clock owns turn advancement; this board just reports in
+                    multiverse.completeSubTurn(this.timelineId);
+                } else {
+                    this.nextTurn();
+                }
+
+                if (gameSync.isMultiplayer && gameSync.isHost) gameSync.update(this, true);
+            }
+        }, 1000);
+    }
+    // Sync intermediate state (e.g. after building)
+    if (gameSync.isMultiplayer && gameSync.isHost) gameSync.update(this);
   }
 
   toJSON() {
@@ -696,6 +927,7 @@ class GameState {
       friendlyRobber: !!this.friendlyRobber,
       aiDifficulty: this.aiDifficulty || 'Normal',
       desertHistory: this.desertHistory || [],
+      pendingSplit: !!this.pendingSplit,
       started: !!this.started
     };
   }
@@ -742,7 +974,9 @@ class GameState {
     }
 
     // WAKE UP AI: If turn changed to a bot and we are the host, trigger AI logic
-    if (gameSync.isHost && (this.currentPlayerIdx !== oldIdx || this.turnToken !== oldToken)) {
+    // (In 5D the MultiverseManager drives all board wakes, so clones never self-start.)
+    const is5DManaged = (is5DMode(this.gameMode) && typeof multiverse !== 'undefined' && multiverse);
+    if (gameSync.isHost && !is5DManaged && (this.currentPlayerIdx !== oldIdx || this.turnToken !== oldToken)) {
         if (this.currentPlayer.isBot && !this.winner) {
             const token = this.turnToken;
             if (this.phase === 'INITIAL') {
@@ -763,6 +997,7 @@ class GameState {
   }
 
   buyDevCard(p) {
+    if (this.devCardsDisabled) return false;
     if (!p.canAfford(COSTS.DEV_CARD) || this.devCardDeck.length === 0) return false;
     this.returnResources(p, COSTS.DEV_CARD);
     const card = this.devCardDeck.pop();
@@ -773,6 +1008,7 @@ class GameState {
   }
 
   playDevCard(p, idx) {
+    if (this.devCardsDisabled) return false;
     if (this.playedDevCardThisTurn) return false;
     const card = p.devCards[idx];
     if (card.type === 'VP') return false; 
@@ -931,9 +1167,19 @@ class GameState {
     if (this.history.length > 50) this.history.shift(); 
   }
   
-  nextTurn() {
+  nextTurn(force = false) {
+    // In 5D Multiverse, the global clock (MultiverseManager) owns turn advancement.
+    // Individual boards never self-advance; they report completion via completeSubTurn.
+    if (typeof multiverse !== 'undefined' && multiverse && multiverse.is5D && !force && !this.isHistorical) {
+        this.isDone = true;
+        return;
+    }
+
     this.turnToken++;
     this.totalTurns++;
+    
+    // In 5D mode, if we were called on a single GS, ensure we sync the switch for all if possible
+    // Only the master/active one should drive global nextTurn in main.js
     
     // Find the next player who isn't eliminated
     const oldIdx = this.currentPlayerIdx;
@@ -951,13 +1197,13 @@ class GameState {
 
     if (passedZero) {
         this.rotations++;
-        if (this.gameMode === 'Expanding Board (Experimental)' && this.rotations >= this.nextExpansionRotations && this.rotations > 0) {
+        if (isExpMode(this.gameMode) && this.rotations >= this.nextExpansionRotations && this.rotations > 0) {
             this.expandBoard();
             this.nextExpansionRotations = this.calculateNextExpansion();
         }
 
         // Battle Royale Shrinking
-        if (this.gameMode === 'Battle Royale' && this.rotations > parseInt(this.brGraceRotations)) {
+        if (isBRMode(this.gameMode) && this.rotations > parseInt(this.brGraceRotations)) {
             const rotationsInBR = this.rotations - parseInt(this.brGraceRotations);
             if (rotationsInBR % parseInt(this.brShrinkInterval) === 0) {
                 this.shrinkBoard();
@@ -965,7 +1211,7 @@ class GameState {
         }
 
         // Record desert history trend per rotation for the victory graph
-        if (this.gameMode === 'Expanding Board (Experimental)') {
+        if (isExpMode(this.gameMode)) {
           const hexes = Array.from(this.board.hexes.values());
           const desertCount = hexes.filter(h => h.terrain === HEX_TYPES.DESERT).length;
           const currentPct = Math.round((desertCount / hexes.length) * 100);
@@ -976,6 +1222,9 @@ class GameState {
     this.hasRolled = false;
     this.aiTradeAttempts = 0; // Reset for the next player
     this.playedDevCardThisTurn = false;
+    this.movingRobber = false;
+    this.selectedRobberIdx = null;
+    this.waitingToPickVictim = false;
     
     // Clear any leftover trades from previous turn
     if (this.activeTrade) this.clearTrade();
@@ -983,7 +1232,7 @@ class GameState {
     this.players.forEach(p => p.calculateVP(this.longestRoadHolderId, this.largestArmyHolderId));
     
     // Elimination check for Expanding Board or Battle Royale
-    if ((this.gameMode === 'Expanding Board (Experimental)' || this.gameMode === 'Battle Royale') && this.phase === 'PLAY') {
+    if ((isExpMode(this.gameMode) || isBRMode(this.gameMode)) && this.phase === 'PLAY') {
         this.checkEliminations();
     }
 
@@ -1002,7 +1251,11 @@ class GameState {
 
     if (this.currentPlayer.isBot && !this.winner) {
       const token = this.turnToken;
-      setTimeout(() => { if (token === this.turnToken) this.aiTurn(); }, 1000);
+      if (typeof this.aiTurn === 'function') {
+        setTimeout(() => { if (token === this.turnToken) this.aiTurn(); }, 1000);
+      } else {
+        console.error("CRITICAL: aiTurn is not a function on GameState instance!", this);
+      }
     }
   }
 
@@ -1336,53 +1589,9 @@ class GameState {
     if (gameSync.isMultiplayer && gameSync.isHost) gameSync.update(this, true);
   }
 
-  aiTurn() {
-    if (gameSync.isMultiplayer && !gameSync.isHost) return;
-    if (this.winner || !this.currentPlayer.isBot || this.hasRolled) return;
-    this.rollDice();
-    if (gameSync.isMultiplayer && gameSync.isHost) gameSync.update(this, true);
-    
-    // Check if we need to discard or move robber (rollDice handles it, but we might need to wait)
-    let delay = 1500;
-    if (this.dice[0] + this.dice[1] === 7) delay = 3500; // Longer delay for robber movement/discarding
-
-    const token = this.turnToken;
-    setTimeout(() => { if (token === this.turnToken) this.aiContinueTurn(); }, delay);
-  }
-
-  aiContinueTurn() {
-    if (gameSync.isMultiplayer && !gameSync.isHost) return;
-    // Basic turn safety
-    if (this.winner || !this.currentPlayer.isBot || this.phase !== 'PLAY') return;
-
-    // Wait if we are still resolving a 7-roll (discards or robber movement)
-    if (this.waitingForDiscards.length > 0 || this.movingRobber || this.waitingToPickVictim) {
-        const token = this.turnToken;
-        setTimeout(() => { if (token === this.turnToken) this.aiContinueTurn(); }, 1000);
-        return;
-    }
-
-    this.aiPlay();
-    
-    // Check if we just proposed a trade to a human player
-    const isWaitingOnHumanTrade = this.activeTrade && !this.players[this.activeTrade.targetId].isBot;
-
-    if (!isWaitingOnHumanTrade && !this.waitingToPickVictim && !this.movingRobber) {
-        // End turn after small delay
-        const token = this.turnToken;
-        setTimeout(() => { 
-            if (token === this.turnToken) {
-                this.nextTurn(); 
-                if (gameSync.isMultiplayer && gameSync.isHost) gameSync.update(this, true);
-            }
-        }, 1000);
-    }
-    // Sync intermediate state (e.g. after building)
-    if (gameSync.isMultiplayer && gameSync.isHost) gameSync.update(this);
-  }
-
   aiPlayDevCards() {
     const p = this.currentPlayer;
+    if (this.devCardsDisabled) return;
     if (this.playedDevCardThisTurn || p.devCards.length === 0) return;
 
     // AI strategy for playing cards
@@ -1451,12 +1660,12 @@ class GameState {
     });
     // Boost value for ports to encourage expansion/trading in PLAY phase
     // Discourage starting on a port in INITIAL phase unless tiles are amazing
-    if (v.port && this.aiDifficulty !== 'Beginner') {
+    if (v.port && this.aiBrain !== 'Beginner') {
         value += (this.phase === 'INITIAL') ? -1.5 : 1.5;
     }
     
     // Expanding Board: Strongly boost preference for edge/coastline tiles to ensure growth
-    if (this.gameMode === 'Expanding Board (Experimental)' && this.aiDifficulty !== 'Beginner') {
+    if (isExpMode(this.gameMode) && this.aiBrain !== 'Beginner') {
         const dist = Math.hypot(v.x, v.y);
         const maxDist = (this.board.radius + 1) * 1.5 * (this.board.hexSize || 50);
         // Extreme preference for expanding - bots will "race" to the edge
@@ -1464,7 +1673,7 @@ class GameState {
     }
 
     // Battle Royale: Strategy for survival
-    if (this.gameMode === 'Battle Royale' && this.aiDifficulty !== 'Beginner') {
+    if (isBRMode(this.gameMode) && this.aiBrain !== 'Beginner') {
         const ring = this.board.getVertexRing(vKey);
         
         if (this.phase === 'INITIAL') {
@@ -1491,9 +1700,22 @@ class GameState {
     return value;
   }
 
+  // Effective brain tier for every non-strike AI decision. "Multiverse Master" is a copy of the
+  // smartest tier (Master) for building/trading/etc.; it differs ONLY in always striking robbers
+  // across timelines (handled separately from this.aiDifficulty).
+  get aiBrain() {
+      const d = this.aiDifficulty;
+      return (d === 'Multiverse Master') ? 'Master' : (d || 'Normal');
+  }
+
+  // Development cards are disabled in 5D Multiverse: they are per-board state (bought on whichever
+  // board happens to be selected) but their effects leak across timelines, which is confusing and
+  // broken in the lockstep multiverse. gameMode persists through every timeline split / clone.
+  get devCardsDisabled() { return is5DMode(this.gameMode); }
+
   aiPlay() {
     const p = this.currentPlayer;
-    const diff = this.aiDifficulty;
+    const diff = this.aiBrain;
     let madeAction = true;
     let loops = 0;
 
@@ -1503,7 +1725,7 @@ class GameState {
     // Beginner skips turn phase early 20% of the time to be more "forgetful"
     // However, they won't skip if they are holding too many resources (fear of robber)
     const initialTotal = Object.values(p.resources).reduce((a, b) => a + b, 0);
-    const discardLimit = (this.gameMode === 'Battle Royale' ? this.brDiscardLimit : 7);
+    const discardLimit = (isBRMode(this.gameMode) ? this.brDiscardLimit : 7);
     if (diff === 'Beginner' && initialTotal <= discardLimit && Math.random() > 0.8) return;
 
     while (madeAction && loops < 20) {
@@ -1604,8 +1826,8 @@ class GameState {
         if (madeAction) continue;
 
         // 3. BUILD CITY - Priority for VP and resource boost
-        const inExpMode = (this.gameMode === 'Expanding Board (Experimental)');
-        const inBRMode = (this.gameMode === 'Battle Royale');
+        const inExpMode = (isExpMode(this.gameMode));
+        const inBRMode = (isBRMode(this.gameMode));
         const canSettleNow = p.canAfford(COSTS.SETTLEMENT) && Array.from(this.board.vertices.keys()).some(v => Rules.canPlaceSettlement(this.board, v, p, this.phase, this.gameMode));
         
         // Battle Royale Holding Pattern: if we are safe, we stay put to save resources for disasters
@@ -1720,7 +1942,7 @@ class GameState {
                 const brGoalDist = (p.settlements.length > 0 || p.cities.length > 0) ? 
                     Math.min(...[...p.settlements, ...p.cities].map(id => this.board.getVertexRing(id))) : 20;
 
-                if (this.gameMode === 'Battle Royale') {
+                if (isBRMode(this.gameMode)) {
                     // EMERGENCY: If our structures are on the edge, we MUST save for a settlement to escape.
                     const structures = [...p.settlements, ...p.cities];
                     const isOnEdge = structures.some(id => this.board.getVertexRing(id) >= this.board.radius - 1);
@@ -1769,8 +1991,8 @@ class GameState {
           }
         }
 
-        // 5. BUY DEV CARD
-        if (p.canAfford(COSTS.DEV_CARD) && this.devCardDeck.length > 0) {
+        // 5. BUY DEV CARD  (development cards are disabled in 5D Multiverse)
+        if (!this.devCardsDisabled && p.canAfford(COSTS.DEV_CARD) && this.devCardDeck.length > 0) {
             // Master AI will buy cards more aggressively if they have excess resources
             let cardChance = (diff === 'Master') ? 1.0 : (diff === 'Skilled' ? 0.6 : 0.3);
             let shouldBuy = Math.random() < cardChance;
@@ -1828,7 +2050,7 @@ class GameState {
   rollDice() {
     if (this.hasRolled) return;
     this.dice = [Math.floor(Math.random()*6)+1, Math.floor(Math.random()*6)+1];
-    
+
     // Look at the in-game UI element for the animation setting
     const animToggle = document.getElementById('toggleDiceAnim');
     const shouldAnimate = animToggle ? animToggle.checked : true;
@@ -1840,29 +2062,40 @@ class GameState {
     this.hasRolled = true;
     if (typeof setupTradeUI === 'function') setupTradeUI();
 
+    const is5DBoard = (is5DMode(this.gameMode) && typeof multiverse !== 'undefined' && multiverse);
+
     if (tot === 7) {
-      this.log('Roll 7!');
-      this.waitingForDiscards = [];
-      const discardLimit = (this.gameMode === 'Battle Royale' ? this.brDiscardLimit : 7);
-      this.players.forEach(p => {
-        const totalRes = Object.values(p.resources).reduce((a,b) => a+b, 0);
-        if (totalRes > discardLimit) {
-            const count = Math.ceil(totalRes / 2);
-            this.waitingForDiscards.push(p.id);
-            if (p.isBot) {
-                setTimeout(() => this.aiDiscard(p.id, count), 1000 + Math.random() * 1000);
-            }
-        }
-      });
-      
-      if (this.waitingForDiscards.length > 0) {
-          const humanNeedsDiscard = this.waitingForDiscards.includes(gameSync.localPlayerId) && !isOnlyBotsMode;
-          if (humanNeedsDiscard) {
-              const totalRes = Object.values(this.players[gameSync.localPlayerId].resources).reduce((a,b) => a+b, 0);
-              if (typeof setupDiscardUI === 'function') setupDiscardUI(Math.ceil(totalRes / 2));
-          }
+      this.log(is5DBoard ? 'Roll 7! Reality trembles...' : 'Roll 7!');
+
+      if (is5DBoard) {
+        // 5D: no hand limit, no discards. Move robber + steal, then this timeline may
+        // fracture (chance-based, see onSevenResolved hooks).
+        this.pendingSplit = true;
+        this.waitingForDiscards = [];
+        this.startRobberPhase();
       } else {
-          this.startRobberPhase();
+        this.waitingForDiscards = [];
+        const discardLimit = (isBRMode(this.gameMode) ? this.brDiscardLimit : 7);
+        this.players.forEach(p => {
+          const totalRes = Object.values(p.resources).reduce((a,b) => a+b, 0);
+          if (totalRes > discardLimit) {
+              const count = Math.ceil(totalRes / 2);
+              this.waitingForDiscards.push(p.id);
+              if (p.isBot) {
+                  setTimeout(() => this.aiDiscard(p.id, count), 1000 + Math.random() * 1000);
+              }
+          }
+        });
+
+        if (this.waitingForDiscards.length > 0) {
+            const humanNeedsDiscard = this.waitingForDiscards.includes(gameSync.localPlayerId) && !isOnlyBotsMode;
+            if (humanNeedsDiscard) {
+                const totalRes = Object.values(this.players[gameSync.localPlayerId].resources).reduce((a,b) => a+b, 0);
+                if (typeof setupDiscardUI === 'function') setupDiscardUI(Math.ceil(totalRes / 2));
+            }
+        } else {
+            this.startRobberPhase();
+        }
       }
     } else {
       this.board.hexes.forEach((h, id) => {
@@ -1880,8 +2113,9 @@ class GameState {
 
   aiDiscard(playerId, count) {
     if (gameSync.isMultiplayer && !gameSync.isHost) return;
+    
     const p = this.players[playerId];
-    const diff = this.aiDifficulty;
+    const diff = this.aiBrain;
     
     for (let i = 0; i < count; i++) {
         let resTypes = Object.keys(p.resources).filter(k => p.resources[k] > 0);
@@ -1915,9 +2149,125 @@ class GameState {
       this.movingRobber = true;
       this.selectedRobberIdx = (this.multiRobber) ? null : 0;
     } else {
-      this.aiMoveRobber();
+      // A smarter bot is more likely to hurl the robber into another timeline instead of
+      // placing it locally. If no strike happens, fall back to the normal local move.
+      if (!this.maybeCrossDimensionStrike()) this.aiMoveRobber();
     }
   }
+
+  // The bot robber brain: decide whether THIS rolled-7 robber should be thrown across the
+  // multiverse instead of placed locally. Frequency and time-travel appetite scale with tier.
+  maybeCrossDimensionStrike() {
+    if (!is5DMode(this.gameMode)) return false;
+    if (gameSync.isMultiplayer && !gameSync.isHost) return false;
+    const mv = (typeof multiverse !== 'undefined') ? multiverse : null;
+    if (!mv || mv.finished || mv.awaitingPlayStart) return false;
+    if (!this.currentPlayer.isBot) return false;
+    if (mv.isRobberTeleport && mv.isRobberTeleport()) return false;   // a human strike is mid-flight
+    if (!this.pendingSplit) return false;   // only a rolled 7 (a pending split) crosses dimensions; knight stays local
+    if (!this.robberHexIds || this.robberHexIds.length === 0) return false;
+    const srcTl = mv.tlByGs(this);
+    if (!srcTl || srcTl.status !== 'live') return false;
+
+    const prof = ROBBER_STRIKE_PROFILE[this.aiDifficulty] || ROBBER_STRIKE_PROFILE['Normal'];
+    if (prof.chance <= 0) return false;
+
+    // Choose + validate a target BEFORE the roll so a bot with no reachable board never wastes one.
+    const plan = this.pickStrikeTarget(mv, srcTl, prof);
+    if (!plan) return false;
+    if (Math.random() * 100 >= prof.chance) return false;
+
+    const rivalId = this._topRivalId(this.currentPlayer.id);
+    return mv.botRobberStrike(this, plan, (recvGS) => aiBestRobberHex(recvGS, rivalId));
+  }
+
+  // Which other board to strike. Normally (chaos off / not firing) the bot picks the best LIVE board
+  // regardless of which turn column it sits in. When chaos fires it jumps to a random PAST turn and
+  // strikes the best board that existed on that turn (forking a trailing branch).
+  pickStrikeTarget(mv, srcTl, prof) {
+    const chaos = (mv && typeof mv.robberChaos === 'number') ? Math.max(0, Math.min(100, mv.robberChaos)) : 0;
+    const rivalId = this._topRivalId(this.currentPlayer.id);
+
+    // Every other timeline's LIVE board is a normal target; its past snapshots (still kept in full)
+    // are grouped by turn so chaos can reach a specific earlier turn. Lives AND frozen boards count,
+    // so a chaotic strike can genuinely reach back into a dead branch's history.
+    const lives = [];
+    const pastTurns = new Map();            // turn -> [{ tlId, snapIdx }]
+    (mv.timelines || []).forEach(t => {
+        if (!t || t.id === srcTl.id) return;
+        if (t.status === 'live') lives.push(t);
+        for (let i = 0; i < t.snapshots.length; i++) {
+            const s = t.snapshots[i];
+            if (!s || !s.fullJson) continue;
+            if (!pastTurns.has(s.turn)) pastTurns.set(s.turn, []);
+            pastTurns.get(s.turn).push({ tlId: t.id, snapIdx: i });
+        }
+    });
+
+    // CHAOS: jump to a random past turn, then take the best board that existed on that turn.
+    if (chaos > 0 && pastTurns.size && Math.random() * 100 < chaos) {
+        const turnList = Array.from(pastTurns.keys());
+        const T = turnList[Math.floor(Math.random() * turnList.length)];
+        const best = this._bestPastOnTurn(mv, pastTurns.get(T), rivalId);
+        if (best) return best;
+    }
+
+    // STRATEGIC: the best board among all live boards, regardless of turn.
+    if (lives.length) {
+        const scored = lives.map(t => ({ tl: t, score: aiRobberTargetFor(t.gs, rivalId).score }));
+        scored.sort((a, b) => b.score - a.score);
+        const n = Math.max(1, Math.min(scored.length, prof.pick));
+        const pool = scored.slice(0, n);
+        const chosen = pool[Math.floor(Math.random() * pool.length)].tl;
+        return { targetTlId: chosen.id, snapIdx: -1 };
+    }
+
+    // Nothing live to strike: fall back to the best board on the most recent past turn.
+    if (pastTurns.size) {
+        const newestTurn = Math.max.apply(null, Array.from(pastTurns.keys()));
+        const best = this._bestPastOnTurn(mv, pastTurns.get(newestTurn), rivalId);
+        if (best) return best;
+    }
+    return null;
+  }
+
+  // Given the past snapshots that share one turn, score each historical board's best robber landing
+  // and return the plan for the most valuable one (uses the manager's cached snapshot board).
+  _bestPastOnTurn(mv, cands, rivalId) {
+      let list = cands || [];
+      // Keep a single chaotic strike frame-safe: a recent past turn can have a huge fan of timelines.
+      // Score a random sample when it's big; full boards are cached by getSnapshotGS, so this
+      // converges toward the true best across successive strikes instead of rebuilding hundreds at once.
+      const MAX_PAST_SCORE = 24;
+      if (list.length > MAX_PAST_SCORE) {
+          const sample = [];
+          for (let k = 0; k < MAX_PAST_SCORE; k++) sample.push(list[Math.floor(Math.random() * list.length)]);
+          list = sample;
+      }
+      let best = null, bestScore = -Infinity;
+      list.forEach(c => {
+          const tl = mv.getTimelinesById(c.tlId);
+          const g = tl && mv.getSnapshotGS(tl, c.snapIdx);
+          if (!g) return;
+          const sc = aiRobberTargetFor(g, rivalId).score;
+          if (sc > bestScore) { bestScore = sc; best = { targetTlId: c.tlId, snapIdx: c.snapIdx }; }
+      });
+      return best;
+  }
+
+
+
+  // The rival (not `selfId`) with the most victory points on this board — the one worth hurting.
+  _topRivalId(selfId) {
+    let best = null, bv = -1;
+    this.players.forEach(p => {
+        if (!p || p.id === selfId || p.id === -1) return;
+        const vp = p.victoryPoints || 0;
+        if (vp > bv) { bv = vp; best = p.id; }
+    });
+    return best;
+  }
+
 
   aiMoveRobber() {
     if (gameSync.isMultiplayer && !gameSync.isHost) return;
@@ -1943,69 +2293,45 @@ class GameState {
     }
     this.selectedRobberIdx = robberToMoveIdx;
 
-    // 2. Pick destination
-    const hexKeys = Array.from(this.board.hexes.keys()).filter(k => !this.robberHexIds.includes(k));
-    let bestHex = null;
-    let maxScore = -1;
-
-    for (const key of hexKeys) {
-      const h = this.board.hexes.get(key);
-      if (h.terrain === HEX_TYPES.DESERT) continue;
-
-      // Friendly Robber check: cannot place if ANY player on hex has <= 2 VP
-      if (this.friendlyRobber) {
-        const hasProtectedPlayer = h.vertices.some(vk => {
-          const v = this.board.getVertex(vk);
-          return v.ownerId !== null && v.ownerId !== this.currentPlayerIdx && this.players[v.ownerId].victoryPoints <= 2;
-        });
-        if (hasProtectedPlayer) continue;
-      }
-
-      let hexScore = 0;
-      h.vertices.forEach(vk => {
-        const v = this.board.getVertex(vk);
-        if (v.ownerId !== null && v.ownerId !== this.currentPlayerIdx) {
-          hexScore += v.isCity ? 2 : 1;
-        }
-      });
-
-      if (hexScore > maxScore) {
-        maxScore = hexScore;
-        bestHex = key;
-      }
-    }
-
-    if (!bestHex) {
-      // Fallback: Pick a random hex that doesn't violate friendly robber (if possible)
-      const safeHexes = hexKeys.filter(k => {
-        if (!this.friendlyRobber) return true;
-        const h = this.board.hexes.get(k);
-        return !h.vertices.some(vk => {
-          const v = this.board.getVertex(vk);
-          return v.ownerId !== null && v.ownerId !== this.currentPlayerIdx && this.players[v.ownerId].victoryPoints <= 2;
-        });
-      });
-      bestHex = safeHexes.length > 0 ? safeHexes[Math.floor(Math.random() * safeHexes.length)] : hexKeys[Math.floor(Math.random() * hexKeys.length)];
-    }
-
-    this.moveRobber(bestHex);
+    // 2. Pick the best destination hex (shared scorer; same logic a cross-dimension strike uses)
+    const target = aiRobberTargetFor(this);
+    this.moveRobber(target.hexId);
   }
 
   moveRobber(hexId) {
     if (this.selectedRobberIdx === null) return;
-    if (this.robberHexIds.includes(hexId)) return;
     
-    const oldPos = this.robberHexIds[this.selectedRobberIdx];
-    this.robberHexIds[this.selectedRobberIdx] = hexId;
+    const isOccupied = this.robberHexIds.includes(hexId);
+
+    // Occupied hexes are invalid destinations for the human
+    if (isOccupied) {
+        this.log(`Occupied hex! Pick an empty one.`);
+        return; 
+    }
+    
+    // Commit to the move
+    const sIdx = this.selectedRobberIdx;
     this.movingRobber = false;
     this.selectedRobberIdx = null;
 
+    const oldPos = this.robberHexIds[sIdx];
+    this.robberHexIds[sIdx] = hexId;
+    
     const oldHex = this.board.hexes.get(oldPos);
     const newHex = this.board.hexes.get(hexId);
     const oldName = oldHex ? oldHex.terrain.name : "the abyss";
     const newName = newHex ? newHex.terrain.name : "the unknown";
 
     this.log(`Robber moved from ${oldName} to ${newName}`);
+
+    this.performRobberAt(hexId);
+  }
+
+  // Shared robbery: assumes a robber now sits on hexId. Steal from an adjacent rival
+  // (respecting friendlyRobber) and resolve any pending 5D split. Used by both a local
+  // move and a cross-dimension incoming robber.
+  performRobberAt(hexId) {
+    const newHex = this.board.hexes.get(hexId);
 
     // Find players to rob
     const victims = [];
@@ -2028,6 +2354,7 @@ class GameState {
 
     if (victims.length === 0) {
       this.log("No valid players to rob.");
+      this.resolvePendingSplit(); // Branch now if no victims
       if (gameSync.isMultiplayer) gameSync.update(this, true);
       return;
     }
@@ -2052,10 +2379,31 @@ class GameState {
     }
   }
 
+  // 5D cross-dimension robber: a robber arrives from another timeline and lands on hexId.
+  placeIncomingRobber(hexId) {
+    if (!this.robberHexIds.includes(hexId)) this.robberHexIds.push(hexId);
+    this.pendingIncomingRobber = false;
+    this.log('A robber bleeds through from another timeline...');
+    this.performRobberAt(hexId);
+  }
+
+  // 5D cross-dimension robber: this board's robber leaves for another timeline. Its hex
+  // is freed, so production there resumes.
+  removeRobberFromBoard() {
+    if (!this.robberHexIds || this.robberHexIds.length === 0) return null;
+    const idx = (this.selectedRobberIdx != null && this.selectedRobberIdx < this.robberHexIds.length)
+      ? this.selectedRobberIdx : 0;
+    const removed = this.robberHexIds.splice(idx, 1)[0];
+    this.selectedRobberIdx = null;
+    this.log('The robber is torn away to another timeline.');
+    return removed;
+  }
+
   robPlayer(target) {
     this.waitingToPickVictim = false;
     const resTypes = Object.keys(target.resources).filter(k => target.resources[k] > 0);
     if (resTypes.length === 0) {
+      this.resolvePendingSplit();
       if (gameSync.isMultiplayer) gameSync.update(this, true);
       return;
     }
@@ -2064,7 +2412,17 @@ class GameState {
     target.resources[r]--;
     this.currentPlayer.resources[r]++;
     this.log(`${this.currentPlayer.name} stole 1 ${r} from ${target.name}`);
+    this.resolvePendingSplit();
     if (gameSync.isMultiplayer) gameSync.update(this, true);
+  }
+
+  // 5D: a rolled 7 fractures this timeline once the robbery fully resolves
+  resolvePendingSplit() {
+    if (is5DMode(this.gameMode) && this.pendingSplit && typeof multiverse !== 'undefined' && multiverse) {
+        multiverse.onSevenResolved(this, !!this._forceSplit);
+    }
+    this._forceSplit = false;
+    this.pendingSplit = false;
   }
 
   getTradeRate(player, res) {
@@ -2097,6 +2455,12 @@ class GameState {
   }
 
   proposePlayerTrade(targetId, give, get, isAI = false) {
+    // Player-to-player trading is disabled in the 5D Multiverse to prevent timeline-swapping chaos.
+    if (is5DMode(this.gameMode)) {
+        if (!isAI) this.log("Inter-timeline trading is forbidden by the laws of physics.");
+        return false;
+    }
+
     const sender = this.currentPlayer;
     const target = this.players[targetId];
 
@@ -2114,13 +2478,19 @@ class GameState {
     }
 
     // If AI is sender and target is Human, check immediately to avoid flickering UI.
-    // If the human doesn't have the items, the AI will silently fail this attempt and try something else.
-    if (isAI && !target.isBot && !target.hasResources(get)) {
-        return false;
+    if (isAI && !target.isBot) {
+        if (!target.hasResources(get) || this.isSilentSim) {
+            return false;
+        }
     }
 
     this.activeTrade = { senderId: sender.id, targetId, give, get, timeRemaining: 20 };
     this.log(`${sender.name} proposed a trade to ${target.name}`);
+
+    // If target is a human, show a notification in case they're busy elsewhere
+    if (!target.isBot && target.id === gameSync.localPlayerId) {
+        showToast(`${sender.name} proposed a trade!`, "info");
+    }
 
     // If AI proposed to another Bot, we keep the small delay for "thinking" before rejection
     if (isAI && target.isBot && !target.hasResources(get)) {
@@ -2285,15 +2655,21 @@ class GameState {
     } else { 
       this.phase = 'PLAY'; this.currentPlayerIdx = 0; this.log('Play Phase Started!'); 
       this.players.forEach(p => p.calculateVP(this.longestRoadHolderId, this.largestArmyHolderId));
-      if (this.currentPlayer.isBot && (!gameSync.isMultiplayer || gameSync.isHost)) {
+      if (is5DMode(this.gameMode) && typeof multiverse !== 'undefined' && multiverse) {
+        // The global clock takes over from here: it drives every bot wake and turn flip
+        multiverse.startGlobalClock();
+      } else if (this.currentPlayer.isBot && (!gameSync.isMultiplayer || gameSync.isHost)) {
         const token = this.turnToken;
-        setTimeout(() => { if (token === this.turnToken) this.aiTurn(); }, 1000);
+        if (typeof this.aiTurn === 'function') {
+            setTimeout(() => { if (token === this.turnToken) this.aiTurn(); }, 1000);
+        }
       }
     }
   }
 
   aiInitial() {
     if (gameSync.isMultiplayer && !gameSync.isHost) return;
+    
     const keys = Array.from(this.board.vertices.keys()).filter(k => 
       Rules.canPlaceSettlement(this.board, k, this.currentPlayer, 'INITIAL', this.gameMode)
     );
@@ -2304,7 +2680,7 @@ class GameState {
     }
 
     let bestV;
-    const diff = this.aiDifficulty;
+    const diff = this.aiBrain;
     if (diff === 'Master') {
         bestV = keys.reduce((max, curr) => this.getVertexValue(curr) > this.getVertexValue(max) ? curr : max);
     } else if (diff === 'Skilled' || diff === 'Normal') {
@@ -2396,7 +2772,7 @@ class GameState {
         if (p.isEliminated || p.id === -1) return;
 
         // BATTLE ROYALE: Primary check is the presence of structures
-        if (this.gameMode === 'Battle Royale') {
+        if (isBRMode(this.gameMode)) {
             if (p.settlements.length === 0 && p.cities.length === 0) {
                 this.log(`💀 ${p.name} has been wiped out and eliminated!`);
                 p.isEliminated = true;
@@ -2443,9 +2819,9 @@ class GameState {
 
     const activePlayers = this.players.filter(p => !p.isEliminated);
     if (activePlayers.length === 0 && !this.winner) {
-        this.winner = { name: (this.gameMode === 'Battle Royale' ? "The Circle" : "The Desert"), id: -1, color: "#f4a460", isEnvironment: true };
+        this.winner = { name: (isBRMode(this.gameMode) ? "The Circle" : "The Desert"), id: -1, color: "#f4a460", isEnvironment: true };
         this.log(`🏜️ TOTAL DEFEAT: All players have been eliminated. ${this.winner.name} wins.`);
-    } else if (this.gameMode === 'Battle Royale' && activePlayers.length === 1 && this.phase === 'PLAY' && !this.winner) {
+    } else if (isBRMode(this.gameMode) && activePlayers.length === 1 && this.phase === 'PLAY' && !this.winner) {
         this.winner = activePlayers[0];
         this.winner.id = activePlayers[0].id;
         this.log(`🏆 VICTORY ROYALE! ${this.winner.name} is the last survivor!`);
@@ -2465,7 +2841,13 @@ class GameState {
   }
 
   checkWinner() { 
-    if (this.gameMode === 'Battle Royale') {
+    if (is5DMode(this.gameMode) && typeof multiverse !== 'undefined' && multiverse) {
+        // Per-board victory FREEZES the timeline; only a multiverse majority ends the game.
+        multiverse.onBoardVictory(this);
+        return;
+    }
+
+    if (isBRMode(this.gameMode)) {
         // Only allow a winner when board has fully shrunk
         if (this.board.radius > 2) return;
 
@@ -2560,12 +2942,23 @@ class CanvasRenderer {
     }
 
     this.ctx.clearRect(0,0,this.canvas.width,this.canvas.height);
-    const isHumanTurn = gs.currentPlayerIdx === gameSync.localPlayerId && !gs.currentPlayer.isBot;
-    
+
     this.ctx.save();
     // Centralize and apply pan/zoom
     this.ctx.translate(this.canvas.width/2 + this.camera.x, this.canvas.height/2 + this.camera.y);
     this.ctx.scale(this.camera.zoom, this.camera.zoom);
+    this._renderBoardContent(gs, hover, true);
+    this.ctx.restore();
+
+    this._renderFooter(gs);
+  }
+
+  // Draws the board (sea, hexes, numbers, roads, ports, structures, robbers, VFX)
+  // into this.ctx / this.board. The caller must already have applied the world
+  // transform (translate + scale). `interactive` enables the hover / valid-build /
+  // robber-move highlights and uses `hover` for the pointer target.
+  _renderBoardContent(gs, hover, interactive) {
+    const isHumanTurn = interactive && gs.currentPlayerIdx === gameSync.localPlayerId && !gs.currentPlayer.isBot;
 
     // Draw Sea Background (Scales with board size: +3.0 hexes beyond the furthest vertex)
     // Rotated by 30 degrees (PI/6) to match the pointy-topped silhouette of the hex grid
@@ -2578,7 +2971,7 @@ class CanvasRenderer {
       
       // Battle Royale: Highlight the "Winner's Circle" (Center 2 radius) boundary
       const ring = Math.max(Math.abs(h.q), Math.abs(h.r), Math.abs(-h.q - h.r));
-      const isWinnerCircle = gs.gameMode === 'Battle Royale' && ring <= 2;
+      const isWinnerCircle = isBRMode(gs.gameMode) && ring <= 2;
 
       this.drawPoly(px, py, 6, this.board.hexSize, h.terrain.color, isHumanTurn && hover?.id === `${h.q},${h.r}`);
       
@@ -2765,8 +3158,8 @@ class CanvasRenderer {
       }
 
       // Selection/Placement highlight
-      if (gs.movingRobber && !gs.currentPlayer.isBot) {
-        if (gs.multiRobber && gs.selectedRobberIdx === null) {
+      if (interactive && (gs.movingRobber || gs.pendingIncomingRobber) && !gs.currentPlayer.isBot) {
+        if (!gs.pendingIncomingRobber && gs.multiRobber && gs.selectedRobberIdx === null) {
           // Highlight existing robbers to pick one
           if (robberIdx !== -1) {
             this.ctx.strokeStyle = 'cyan'; this.ctx.lineWidth = 3;
@@ -2774,7 +3167,8 @@ class CanvasRenderer {
           }
         } else if (!gs.robberHexIds.includes(id)) {
           // Highlight placement destinations
-          this.ctx.strokeStyle = 'cyan'; this.ctx.lineWidth = 3;
+          this.ctx.strokeStyle = gs.pendingIncomingRobber ? '#e67e22' : 'cyan';
+          this.ctx.lineWidth = 3;
           this.ctx.setLineDash([5, 5]);
           this.ctx.beginPath(); this.ctx.arc(px, py, 43, 0, Math.PI*2); this.ctx.stroke();
           this.ctx.setLineDash([]);
@@ -2798,9 +3192,11 @@ class CanvasRenderer {
       }
     });
     gs.effects = gs.effects.filter(eff => eff.life > 0);
+  }
 
-    this.ctx.restore();
-
+  // Screen-space overlays that belong to the focused board only (modal dim,
+  // action/stats panels, and the animated dice burst).
+  _renderFooter(gs) {
     // Backdrop for Canvas UI (Action Panel & Stats)
     // If a modal is active or we are waiting for discards, dim the board but not the canvas header/footer UI
     const isAnyModalVisible = (tradePanel.style.display === 'flex' || 
@@ -2886,6 +3282,21 @@ class CanvasRenderer {
   }
   drawDot(x, y, r) { this.ctx.beginPath(); this.ctx.arc(x, y, r, 0, Math.PI * 2); this.ctx.fill(); }
 
+  // Draw an arbitrary timeline's board into a foreign context at a foreign transform.
+  // The caller has already applied ctx.translate()/ctx.scale() so that board-local
+  // pixel coords (board.hexToPixel) land where intended. Temporarily rebinds
+  // this.ctx / this.board so the shared board routine targets the given board.
+  drawBoardInto(ctx, board, gs, opts = {}) {
+    if (!board || !gs) return;
+    const prevCtx = this.ctx, prevBoard = this.board;
+    this.ctx = ctx; this.board = board;
+    try {
+      this._renderBoardContent(gs, opts.hover || null, !!opts.interactive);
+    } finally {
+      this.ctx = prevCtx; this.board = prevBoard;
+    }
+  }
+
   drawUI(gs) {
     const isMobile = this.canvas.width < 768;
 
@@ -2925,7 +3336,7 @@ class CanvasRenderer {
     let ly = logoOffset + (isMobile ? 22 : 28);
     const human = gs.players[gameSync.localPlayerId];
     const humanTotal = Object.values(human.resources).reduce((a, b) => a + b, 0);
-    const discardLimit = (gs.gameMode === 'Battle Royale' ? gs.brDiscardLimit : 7);
+    const discardLimit = (isBRMode(gs.gameMode) ? gs.brDiscardLimit : 7);
     
     this.ctx.fillStyle = humanTotal > discardLimit ? '#ff4444' : '#fff'; // Red if at risk
     this.ctx.font = isMobile ? 'bold 10px Arial' : 'bold 11px Arial';
@@ -2988,19 +3399,19 @@ class CanvasRenderer {
 
     // Desert percentage, radius, and turn tracking
     let statusText = "";
-    if (gs.gameMode === 'Expanding Board (Experimental)') {
+    if (isExpMode(gs.gameMode)) {
         const hexes = Array.from(gs.board.hexes.values());
         const desertCount = hexes.filter(h => h.terrain === HEX_TYPES.DESERT).length;
         const desertPct = Math.round((desertCount / hexes.length) * 100);
         statusText = `R:${gs.board.radius} | D:${desertPct}% | T:${gs.totalTurns} (R:${gs.rotations})`;
-    } else if (gs.gameMode === 'Battle Royale') {
+    } else if (isBRMode(gs.gameMode)) {
         statusText = `R:${gs.board.radius} | T:${gs.totalTurns} (R:${gs.rotations})`;
     } else {
         statusText = `Turns: ${gs.totalTurns} (R:${gs.rotations})`;
     }
     
-    this.ctx.fillStyle = (gs.gameMode === 'Expanding Board (Experimental)') ? '#f4a460' : 
-                         (gs.gameMode === 'Battle Royale' ? '#e74c3c' : '#fff');
+    this.ctx.fillStyle = (isExpMode(gs.gameMode)) ? '#f4a460' : 
+                         (isBRMode(gs.gameMode) ? '#e74c3c' : '#fff');
     this.ctx.font = isMobile ? 'bold 9px Arial' : 'bold 11px Arial';
     const textWidth = this.ctx.measureText(statusText).width;
     this.ctx.fillText(statusText, rx + STATS_WIDTH - textWidth - 15, ry + 15);
@@ -3009,7 +3420,7 @@ class CanvasRenderer {
     this.ctx.font = isMobile ? '8px Arial' : '10px Arial';
     this.ctx.fillStyle = '#aaa';
     this.ctx.fillText('PLAYER', rx + 15, ry + (isMobile ? 30 : 40));
-    this.ctx.fillText(gs.gameMode === 'Battle Royale' ? 'RING' : 'VP', rx + (isMobile ? 100 : 160), ry + (isMobile ? 30 : 40));
+    this.ctx.fillText(isBRMode(gs.gameMode) ? 'RING' : 'VP', rx + (isMobile ? 100 : 160), ry + (isMobile ? 30 : 40));
     this.ctx.fillText('RD', rx + (isMobile ? 123 : 188), ry + (isMobile ? 30 : 40));
     this.ctx.fillText('DEV', rx + (isMobile ? 143 : 213), ry + (isMobile ? 30 : 40));
     this.ctx.fillText('RES', rx + (isMobile ? 168 : 253), ry + (isMobile ? 30 : 40));
@@ -3028,7 +3439,7 @@ class CanvasRenderer {
       this.ctx.font = isMobile ? '10px Arial' : '12px Arial';
       
       let statValue = "";
-      if (gs.gameMode === 'Battle Royale') {
+      if (isBRMode(gs.gameMode)) {
           const pieces = [...p.settlements, ...p.cities];
           if (pieces.length === 0) {
               statValue = "—";
@@ -3049,7 +3460,7 @@ class CanvasRenderer {
       this.ctx.fillText(gs.calculateLongestPath(p.id), rx + (isMobile ? 123 : 188), py);
       this.ctx.fillText(p.devCards.length.toString(), rx + (isMobile ? 143 : 213), py);
       const totalRes = Object.values(p.resources).reduce((a, b) => a + b, 0);
-      const discardLimit = (gs.gameMode === 'Battle Royale' ? gs.brDiscardLimit : 7);
+      const discardLimit = (isBRMode(gs.gameMode) ? gs.brDiscardLimit : 7);
       
       if (totalRes > discardLimit) {
         this.ctx.fillStyle = '#ff4444'; // Red for danger
@@ -3089,6 +3500,817 @@ class CanvasRenderer {
   }
 }
 
+// Unified 5D surface: one pan/zoom canvas that shows the whole branching multiverse.
+// Current/live timelines render as full playable boards; past turns are compact
+// summary nodes that promote to a full board once you zoom in. Input is driven by
+// InputHandler (this class attaches no listeners of its own).
+class MultiverseViewRenderer {
+    constructor(canvas, multiverse) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext('2d');
+        this.mv = multiverse;
+
+        // Scene transform: screen = pan + center + zoom * scene
+        this.pan = { x: 0, y: 0 };
+        this.zoom = 1.0;
+        this.followLive = true;
+
+        // Layout constants (scene units)
+        this.XSPACING = 260;        // horizontal gap between global turns
+        this.LANE = 200;            // vertical gap between timeline lanes
+        this.BOARD_TARGET = 150;    // scene footprint of a full board
+        this.NODE_R = 30;           // summary node radius
+        this.MIN_ZOOM = 0.16;
+        // Generous flat ceiling: boards are footprint-normalised, so big-radius boards need much
+        // deeper zoom to read their hexes. Deliberately NOT scaled by map size — one max for all.
+        // 40 keeps the Hell board (1141 hexes) individually playable; per-frame full-board draws
+        // are still culled by _onScreen + MAX_FULL_BOARDS, so the cost is one giant board at a time.
+        this.MAX_ZOOM = 40;
+        this.PAST_FULL_ZOOM = 0.8;  // past nodes draw as full boards at/above this
+        this.PLAY_ZOOM = 1.7;       // focused board is playable at/above this
+        this.MAX_FULL_BOARDS = 26;  // bound per-frame cost of full-board draws
+        this.showAllFull = false;   // showcase toggle: render every node as a full board
+        this._targetMode = false;   // cross-dimension robber strike: force full views to pick a target
+
+        // Interaction state
+        this.nodes = [];            // { x, y, tlId, snapIdx, turn } (scene)
+        this.fullNodes = [];        // subset of nodes currently drawn at full-board size
+        this.chips = [];            // { x, y, w, h, tlId, action } (screen px)
+        this.focusTlId = null;      // interactive board id (or null)
+        this.focusNode = null;      // { x, y, bScale } of the focused board
+        this._lastFocus = undefined;
+        this.pointer = { cx: 0, cy: 0, inside: false }; // last mouse position (screen px)
+        this.selectedTlId = null;   // board that shows chrome (focused, or hovered when zoomed out)
+        this._annot = [];           // live boards to annotate in screen space
+        this._rendering = false;
+    }
+
+    // InputHandler feeds the live mouse position here so the view knows which board
+    // the pointer is over (used to pick the "selected" board for chrome when zoomed out).
+    setPointer(cx, cy, inside) {
+        this.pointer.cx = cx; this.pointer.cy = cy; this.pointer.inside = !!inside;
+    }
+
+    // Deterministic organic offset so lanes don't read as a rigid grid
+    laneY(tl) {
+        return tl.row * this.LANE + (((tl.id * 53) % 3) - 1) * 16;
+    }
+
+    worldPos(turn, laneY) {
+        return { x: turn * this.XSPACING, y: laneY };
+    }
+
+    // Approximate pixel half-extent of a board (matches CanvasRenderer sea size)
+    boardExtent(board) {
+        return (board.radius * Math.sqrt(3) + 3.0) * board.hexSize;
+    }
+
+    boardScaleFor(board, refRadius) {
+        // Scale so the board fits the node cell. For size-changing combo modes, refRadius is the
+        // branch's largest-ever radius: the board then fills only board.radius/refRadius of the cell,
+        // so past (smaller / larger) boards render at their true relative size instead of every
+        // node being stretched to fill. Fixed-radius modes pass refRadius === board.radius (no change).
+        const ext = (refRadius != null && refRadius > 0)
+            ? (refRadius * Math.sqrt(3) + 3.0) * board.hexSize
+            : this.boardExtent(board);
+        return (this.BOARD_TARGET * 0.5) / ext;
+    }
+
+    sceneToScreen(x, y) {
+        const w = this.canvas.width, h = this.canvas.height;
+        return { sx: this.pan.x + w / 2 + this.zoom * x, sy: this.pan.y + h / 2 + this.zoom * y };
+    }
+
+    // ---- Coordinate helpers used by InputHandler ----
+    canvasPoint(e) {
+        const r = this.canvas.getBoundingClientRect();
+        const px = (e.clientX !== undefined ? e.clientX : (e.touches && e.touches[0] && e.touches[0].clientX) || 0);
+        const py = (e.clientY !== undefined ? e.clientY : (e.touches && e.touches[0] && e.touches[0].clientY) || 0);
+        return { cx: px - r.left, cy: py - r.top };
+    }
+    screenToScene(cx, cy) {
+        const w = this.canvas.width, h = this.canvas.height;
+        return { x: (cx - (this.pan.x + w / 2)) / this.zoom, y: (cy - (this.pan.y + h / 2)) / this.zoom };
+    }
+    isPlayContext(cx, cy) {
+        if (this.focusTlId === null || this.zoom < this.PLAY_ZOOM || !this.focusNode) return false;
+        const s = this.screenToScene(cx, cy);
+        const half = this.BOARD_TARGET * 0.5;
+        return Math.abs(s.x - this.focusNode.x) <= half && Math.abs(s.y - this.focusNode.y) <= half;
+    }
+    pickChip(cx, cy) {
+        for (const c of this.chips) {
+            if (cx >= c.x - c.w / 2 && cx <= c.x + c.w / 2 && cy >= c.y - c.h / 2 && cy <= c.y + c.h / 2) return c;
+        }
+        return null;
+    }
+    pickNode(cx, cy) {
+        const s = this.screenToScene(cx, cy);
+        let best = null, bd = Infinity;
+        for (const n of this.nodes) {
+            const d = Math.hypot(s.x - n.x, s.y - n.y);
+            if (d < this.NODE_R * 1.5 && d < bd) { bd = d; best = n; }
+        }
+        return best;
+    }
+    // Tap a summary/past node to view it (LIVE boards are reached by zooming, not tapping)
+    selectAt(cx, cy) {
+        const n = this.pickNode(cx, cy);
+        if (!n) return false;
+        if (this.mv.switchTimeline(n.tlId, n.snapIdx)) {
+            showToast(n.snapIdx === -1
+                ? `Reality anchored to Timeline ${n.tlId} (LIVE)`
+                : `Viewing Timeline ${n.tlId} @ turn ${n.turn}`, "info");
+            return true;
+        }
+        return false;
+    }
+    // Cross-dimension robber: which FULL board (the only legal strike destinations) is
+    // under this screen point? Returns the fullNodes entry { x, y, tlId, snapIdx } or null.
+    pickFullNode(cx, cy) {
+        const s = this.screenToScene(cx, cy);
+        const half = this.BOARD_TARGET * 0.5 + 14;
+        for (const n of this.fullNodes) {
+            if (Math.abs(s.x - n.x) <= half && Math.abs(s.y - n.y) <= half) return n;
+        }
+        return null;
+    }
+    // Centre + zoom the view onto a timeline's live node so its hexes become clickable.
+    focusOnLive(tlId) {
+        const tl = this.mv.getTimelinesById(tlId);
+        if (!tl) return;
+        const w = this.canvas.width, h = this.canvas.height;
+        const node = this.worldPos(this.mv.frontierTurn(tl), this.laneY(tl));
+        this.zoom = Math.max(this.zoom, this.PLAY_ZOOM + 0.2);
+        this.pan.x = w / 2 - node.x * this.zoom;
+        this.pan.y = h / 2 - node.y * this.zoom;
+        this.followLive = false;
+        this.render();
+    }
+    // Enter cross-dimension strike targeting: pull back to see the whole tree and render
+    // every eligible board full so the player can pick a destination.
+    enterTargeting() {
+        this._targetMode = true;
+        this.followLive = false;
+        const mv = this.mv;
+        const w = this.canvas.width, h = this.canvas.height;
+        const lastTurn = Math.max(mv.turnNumber, 1);
+        const rows = Math.max(1, mv.timelines.length);
+        const spanX = lastTurn * this.XSPACING + this.BOARD_TARGET * 2;
+        const spanY = (rows - 1) * this.LANE + this.BOARD_TARGET * 2;
+        let z = Math.min((w * 0.92) / spanX, (h * 0.86) / spanY);
+        this.zoom = Math.min(Math.max(z, this.MIN_ZOOM), this.PAST_FULL_ZOOM + 0.05);
+        const centerX = (lastTurn * this.XSPACING) / 2;
+        const centerY = ((rows - 1) * this.LANE) / 2;
+        this.pan.x = w / 2 - centerX * this.zoom;
+        this.pan.y = h / 2 - centerY * this.zoom;
+        this.render();
+    }
+    // Leave targeting: restore normal level-of-detail.
+    exitTargeting() {
+        if (!this._targetMode) return;
+        this._targetMode = false;
+        this.render();
+    }
+    panBy(dx, dy) { this.pan.x += dx; this.pan.y += dy; this.followLive = false; }
+    zoomAt(cx, cy, factor) {
+        const before = this.screenToScene(cx, cy);
+        this.zoom = Math.min(Math.max(this.MIN_ZOOM, this.zoom * factor), this.MAX_ZOOM);
+        const w = this.canvas.width, h = this.canvas.height;
+        this.pan.x = cx - w / 2 - before.x * this.zoom;
+        this.pan.y = cy - h / 2 - before.y * this.zoom;
+        this.followLive = false;
+    }
+
+
+    // Nearest actually-drawn node world-pos to `desiredTurn` for a timeline, so a branch
+    // endpoint can never dangle in empty space when the exact split column has no node.
+    _branchAnchor(tl, lane, desiredTurn) {
+        let best = null, bestDiff = Infinity;
+        const consider = (turn) => {
+            const d = Math.abs(turn - desiredTurn);
+            if (d < bestDiff) { bestDiff = d; best = this.worldPos(turn, lane); }
+        };
+        const snaps = tl.snapshots || [];
+        for (const s of snaps) consider(s.turn);
+        if (tl.status !== 'frozen' && !this.mv.awaitingPlayStart) {
+            consider(this.mv.frontierTurn(tl));
+        }
+        return best;
+    }
+
+    // Whole-multiverse leaderboard + console, drawn in screen space over the unified view. The
+    // standard game shows these via CanvasRenderer.drawUI, which mvView.render() bypasses — so the
+    // 5D view paints its own AGGREGATE (all timelines) versions here.
+    drawMultiversePanels(ctx, w, h) {
+        const mv = this.mv;
+        if (!mv || !mv.timelines || !mv.timelines.length) return;
+        const isMobile = w < 768;
+        ctx.save();
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+
+        // ---------- LEADERBOARD (top-right): whole-multiverse standings ----------
+        const rows = (typeof mv.leaderboard === 'function') ? mv.leaderboard() : [];
+        const need = (typeof mv.majorityNeeded === 'function') ? mv.majorityNeeded() : 1;
+        const LW = isMobile ? 214 : 300;
+        const LHH = isMobile ? 54 : 66;   // title + subtitle + column-header strip, kept clear of each other
+        const LrowH = isMobile ? 26 : 30;
+        const LH = LHH + rows.length * LrowH + 6;
+        const lx = w - LW - 10, ly = 10;
+        ctx.fillStyle = 'rgba(8,8,22,0.80)';
+        ctx.fillRect(lx, ly, LW, LH);
+        ctx.strokeStyle = 'rgba(122,92,224,0.9)'; ctx.lineWidth = 1.5; ctx.strokeRect(lx, ly, LW, LH);
+        ctx.fillStyle = '#cbb8ff'; ctx.font = (isMobile ? 'bold 12px' : 'bold 15px') + ' Arial';
+        ctx.fillText('🌌 MULTIVERSE STANDINGS', lx + 12, ly + (isMobile ? 20 : 24));
+        ctx.fillStyle = (mv.finished && mv.champion) ? '#ffd700' : '#8a7fbf';
+        ctx.font = (isMobile ? '8px' : '10px') + ' Arial';
+        ctx.fillText((mv.finished && mv.champion) ? ('👑 ' + mv.champion.name + ' rules the Multiverse!')
+                     : ('Win ' + need + '/' + mv.timelines.length + ' boards to rule the Multiverse'), lx + 12, ly + (isMobile ? 34 : 42));
+
+        // column headers: PLAYER  🏆boards won  LEAD boards led  BEST best board VP/target
+        const hy = ly + LHH - 4;
+        ctx.fillStyle = '#7d7aa0'; ctx.font = (isMobile ? '8px' : '10px') + ' Arial';
+        ctx.fillText('PLAYER', lx + 12, hy);
+        ctx.fillText('🏆', lx + LW - 120, hy);
+        ctx.fillText('LEAD', lx + LW - 96, hy);
+        ctx.fillText('BEST', lx + LW - 52, hy);
+
+        let topVP = 0;
+        rows.forEach(r => { if (r.bestVP > topVP) topVP = r.bestVP; });
+
+        let yy = ly + LHH;
+        rows.forEach((r, idx) => {
+            if (idx === 0) { ctx.fillStyle = 'rgba(255,215,0,0.08)'; ctx.fillRect(lx + 4, yy, LW - 8, LrowH); }
+            ctx.fillStyle = r.color; ctx.font = (isMobile ? 'bold 10px' : 'bold 12px') + ' Arial';
+            ctx.fillText((r.name || ('P' + r.id)).substring(0, isMobile ? 11 : 15), lx + 12, yy + (isMobile ? 16 : 19));
+            ctx.font = (isMobile ? '10px' : '12px') + ' Arial';
+            ctx.fillStyle = '#ffd700'; ctx.fillText(String(r.won), lx + LW - 116, yy + (isMobile ? 16 : 19));
+            ctx.fillStyle = '#2ecc71'; ctx.fillText(String(r.leading), lx + LW - 84, yy + (isMobile ? 16 : 19));
+            const isClosest = (topVP > 0 && r.bestVP === topVP);
+            ctx.fillStyle = isClosest ? '#fff29a' : '#fff';
+            ctx.fillText((isClosest ? '★' : '') + r.bestVP + '/' + r.target, lx + LW - 52, yy + (isMobile ? 16 : 19));
+            yy += LrowH;
+        });
+
+        // ---------- CONSOLE (bottom-left): whole-game event feed ----------
+        if (!isMobile) {
+            const logs = mv.logs || [];
+            const CW = 372, lineH = 14, maxLines = 13;
+            const shown = logs.slice(-maxLines);
+            const CH = 24 + shown.length * lineH + 6;
+            const cx = 10, cy = h - CH - 10;
+            ctx.fillStyle = 'rgba(0,0,0,0.70)';
+            ctx.fillRect(cx, cy, CW, CH);
+            ctx.strokeStyle = 'rgba(120,120,140,0.55)'; ctx.lineWidth = 1; ctx.strokeRect(cx, cy, CW, CH);
+            ctx.fillStyle = '#7ad0ff'; ctx.font = 'bold 11px Arial';
+            ctx.fillText('📜 MULTIVERSE CONSOLE', cx + 10, cy + 16);
+            ctx.font = '10px Arial';
+            let lyy = cy + 30;
+            shown.forEach(e => {
+                let txt = `[T${e.turn}·B${e.tl}] ${e.msg}`;
+                if (txt.length > 62) txt = txt.substring(0, 59) + '...';
+                ctx.fillStyle = '#c8c8d8';
+                ctx.fillText(txt, cx + 10, lyy);
+                lyy += lineH;
+            });
+        }
+        ctx.restore();
+    }
+
+    render() {
+        if (this._rendering) return;
+        this._rendering = true;
+        try { this._renderImpl(); } finally { this._rendering = false; }
+    }
+
+    _renderImpl() {
+        const ctx = this.ctx;
+        const mv = this.mv;
+        const canvas = this.canvas;
+        const w = canvas.width, h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+        if (!mv) return;
+
+        // A chip from the previous frame that sits under the pointer keeps its board
+        // selected, so moving the mouse down onto the ROLL / END button doesn't drop it.
+        let chipStickTlId = null;
+        if (this.pointer.inside && this.zoom < this.PLAY_ZOOM) {
+            const pc = this.pickChip(this.pointer.cx, this.pointer.cy);
+            if (pc) chipStickTlId = pc.tlId;
+        }
+
+        this.nodes = [];
+        this.fullNodes = [];
+        this.chips = [];
+        this._annot = [];
+
+        // Self-heal: if a strike finished through another path, drop out of targeting mode.
+        if (this._targetMode && !(typeof mv.isRobberTeleport === 'function' && mv.isRobberTeleport())) {
+            this._targetMode = false;
+        }
+
+        const lastTurn = Math.max(mv.turnNumber, 1);
+        this.lastTurn = lastTurn;
+        const lanes = mv.timelines;
+
+        // Auto-follow the leading edge unless the player has taken control
+        if (this.followLive) {
+            const targetX = w / 2 - (lastTurn + 1) * this.XSPACING * this.zoom;
+            const midRow = (lanes.length - 1) / 2;
+            const targetY = h / 2 - (midRow * this.LANE) * this.zoom;
+            this.pan.x += (targetX - this.pan.x) * 0.2;
+            this.pan.y += (targetY - this.pan.y) * 0.1;
+        }
+
+        // Which board is the interactive one this frame?
+        this._chooseFocus(w, h, lastTurn);
+
+        ctx.save();
+        ctx.translate(this.pan.x + w / 2, this.pan.y + h / 2);
+        ctx.scale(this.zoom, this.zoom);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'alphabetic';
+
+        // Curved branch connectors: the parent at its split turn forks to the child
+        // which is staged one turn later (bornTurn = splitTurn + 1). Both ends are snapped
+        // to the nearest actually-rendered node so the curve never dangles in empty space.
+        lanes.forEach(tl => {
+            if (tl.parentId === null || tl.parentId === undefined) return;
+            const parent = mv.getTimelinesById(tl.parentId);
+            if (!parent) return;
+            const from = this._branchAnchor(parent, this.laneY(parent), tl.bornTurn - 1);
+            const to = this._branchAnchor(tl, this.laneY(tl), tl.bornTurn);
+            if (!from || !to) return;
+            this.curveEdge(ctx, from.x, from.y, to.x, to.y, 'rgba(241,196,15,0.75)', 2.5);
+        });
+
+        // Per-timeline ribbon + nodes (level of detail)
+        let fullDrawn = 0;
+        // During a cross-dimension strike, past snapshot boards drop their zoom-in requirement
+        // so they can be ringed/picked just like live boards (which already render full when
+        // on screen). Draws stay bounded by the on-screen test and the per-frame cap.
+        const targetFull = this._targetMode || this.zoom >= this.PAST_FULL_ZOOM;
+        lanes.forEach(tl => {
+            const frozen = tl.status === 'frozen';
+            const ly = this.laneY(tl);
+            // Normal branches stage one column ahead (max of turn and bornTurn); a trailing
+            // branch from a cross-dimension strike keeps a fixed offset behind the front.
+            const liveTurn = mv.frontierTurn(tl);
+
+            const pts = [];
+            tl.snapshots.forEach(snap => pts.push(this.worldPos(snap.turn, ly)));
+            if (!frozen && !mv.awaitingPlayStart) pts.push(this.worldPos(liveTurn, ly));
+            this.strokeSpline(ctx, pts, frozen ? 'rgba(120,120,120,0.35)' : 'rgba(122,92,224,0.5)', 3);
+
+            // Past snapshot nodes: summary, or full board when zoomed in
+            tl.snapshots.forEach((snap, idx) => {
+                const node = this.worldPos(snap.turn, ly);
+                this.nodes.push({ x: node.x, y: node.y, tlId: tl.id, snapIdx: idx, turn: snap.turn });
+                const wantFull = snap.fullJson && (this.showAllFull ||
+                    (fullDrawn < this.MAX_FULL_BOARDS && this._onScreen(node, w, h) && targetFull));
+                if (wantFull) {
+                    fullDrawn++;
+                    this.fullNodes.push({ x: node.x, y: node.y, tlId: tl.id, snapIdx: idx });
+                    const vgs = mv.getSnapshotGS(tl, idx) || tl.gs;
+                    this.drawBoardAt(node.x, node.y, this.boardScaleFor(vgs.board, tl.peakRadius), vgs.board, vgs, false, null);
+                } else {
+                    this.drawSummaryNode(node.x, node.y, tl, snap);
+                }
+            });
+
+            // Live board: always full, interactive only when focused
+            if (!frozen && !mv.awaitingPlayStart) {
+                const node = this.worldPos(liveTurn, ly);
+                const isPending = mv.pendingIds.has(tl.id);
+                const isFocus = (this.focusTlId === tl.id);
+                this.nodes.push({ x: node.x, y: node.y, tlId: tl.id, snapIdx: -1, turn: liveTurn });
+                let drawnFull = false;
+                if (this.showAllFull || (this._onScreen(node, w, h) && fullDrawn < this.MAX_FULL_BOARDS)) {
+                    fullDrawn++;
+                    drawnFull = true;
+                    this.fullNodes.push({ x: node.x, y: node.y, tlId: tl.id, snapIdx: -1 });
+                    this.drawBoardAt(node.x, node.y, this.boardScaleFor(tl.gs.board, tl.peakRadius), tl.gs.board, tl.gs,
+                        isFocus && this.zoom >= this.PLAY_ZOOM, isFocus && window.inp ? window.inp.hover : null);
+                } else {
+                    this.drawLiveMini(node.x, node.y, tl, isPending);
+                }
+                this._annot.push({ x: node.x, y: node.y, tl, isPending, isFocus, drawnFull });
+            }
+        });
+
+        // When zoomed out, ring every ACTIVE (pending) board so it can be spotted anywhere in
+        // the tree — the multiverse spreads boards across many columns/lanes, and past-turn and
+        // trailing-strike boards sit far from the leading edge. Skipped while a robber strike is
+        // being aimed (that pass already draws its own destination rings).
+        if (this.zoom < this.PLAY_ZOOM && !this._targetMode) {
+            const t = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+            const pulse = 2.5 + 2.0 * (0.5 + 0.5 * Math.sin(t / 350));
+            const zz = this.zoom || 1;
+            for (const a of this._annot) {
+                if (!a.isPending) continue;
+                const r = (a.drawnFull ? this.BOARD_TARGET * 0.5 : this.NODE_R) + 10;
+                this.drawHexPath(a.x, a.y, r);
+                ctx.strokeStyle = 'rgba(241,196,15,0.25)';
+                ctx.lineWidth = (pulse + 4) / zz;
+                ctx.stroke();
+                this.drawHexPath(a.x, a.y, r);
+                ctx.strokeStyle = '#f1c40f';
+                ctx.lineWidth = pulse / zz;
+                ctx.stroke();
+            }
+        }
+
+        // Cross-dimension robber targeting: while a strike is armed, ring every board that
+        // is currently drawn full (the only legal destinations) and flag the chosen target.
+        if (mv.isRobberTeleport()) {
+            const pendId = mv.robberTeleport.pendingTargetTlId;
+            const srcId = mv.robberTeleport.sourceTlId;
+            for (const fn of this.fullNodes) {
+                if (fn.tlId === srcId) continue;
+                const isPend = (fn.tlId === pendId);
+                const r = this.BOARD_TARGET * 0.5 + (isPend ? 22 : 16);
+                this.drawHexPath(fn.x, fn.y, r);
+                ctx.strokeStyle = isPend ? '#2ecc71' : '#e67e22';
+                ctx.lineWidth = isPend ? 5 : 3;
+                ctx.setLineDash(isPend ? [] : [10, 8]);
+                ctx.stroke();
+                ctx.setLineDash([]);
+            }
+        }
+
+        // INITIAL phase: single interactive board on timeline 0
+        if (mv.awaitingPlayStart && lanes[0]) {
+            const tl = lanes[0];
+            const node = this.worldPos(0, this.laneY(tl));
+            this.focusNode = { x: node.x, y: node.y, bScale: this.boardScaleFor(tl.gs.board, tl.peakRadius) };
+            this.drawBoardAt(node.x, node.y, this.focusNode.bScale, tl.gs.board, tl.gs, true, window.inp ? window.inp.hover : null);
+        }
+
+        // Keep the shared camera aligned to the focused board so InputHandler maps taps
+        if (window.ren && this.focusNode) {
+            window.ren.camera = {
+                x: this.pan.x + this.zoom * this.focusNode.x,
+                y: this.pan.y + this.zoom * this.focusNode.y,
+                zoom: this.zoom * this.focusNode.bScale
+            };
+        }
+
+        ctx.restore();
+
+        // The chrome (dice / tag / ROLL / END) belongs to a single "selected" board:
+        // the focused board when zoomed in to play, otherwise the board under the mouse
+        // (with sticky selection while the pointer is over the board's own chip).
+        let hoverTlId = chipStickTlId;
+        if (hoverTlId === null && this.pointer.inside) {
+            const hn = this.pickNode(this.pointer.cx, this.pointer.cy);
+            if (hn) hoverTlId = hn.tlId;
+        }
+        this.hoverTlId = hoverTlId;
+        this.selectedTlId = (this.focusTlId != null) ? this.focusTlId : hoverTlId;
+
+        // Screen-space annotations (crisp dice / tags / chips at constant size)
+        for (const a of this._annot) {
+            if (a.tl.id !== this.selectedTlId) continue;
+            const s = this.sceneToScreen(a.x, a.y);
+            if (s.sx < -120 || s.sx > w + 120 || s.sy < -120 || s.sy > h + 120) continue;
+            this.drawBoardChrome(s.sx, s.sy, a.tl, a.isPending, a.isFocus);
+        }
+
+        // Aggregate whole-multiverse leaderboard + console (5D equivalent of the standard
+        // drawUI stats/history panels, which this render path bypasses)
+        this.drawMultiversePanels(ctx, w, h);
+
+        this._syncFocus();
+    }
+
+    _chooseFocus(w, h, lastTurn) {
+        const mv = this.mv;
+        this.focusTlId = null;
+        this.focusNode = null;
+        if (mv.awaitingPlayStart) {
+            const tl = mv.timelines[0];
+            if (tl) {
+                const node = this.worldPos(0, this.laneY(tl));
+                this.focusTlId = tl.id;
+                this.focusNode = { x: node.x, y: node.y, bScale: this.boardScaleFor(tl.gs.board, tl.peakRadius) };
+            }
+            return;
+        }
+        if (this.zoom < this.PLAY_ZOOM) return;
+
+        // Robber placement: while a strike target is chosen, focus THAT board so its hexes are
+        // clickable, even if it already finished its sub-turn this round (not in pendingIds).
+        if (mv.isRobberTeleport && mv.isRobberTeleport() && mv.robberTeleport.pendingTargetTlId != null) {
+            const tt = mv.getTimelinesById(mv.robberTeleport.pendingTargetTlId);
+            if (tt && tt.status === 'live') {
+                const tnode = this.worldPos(mv.frontierTurn(tt), this.laneY(tt));
+                this.focusTlId = tt.id;
+                this.focusNode = { x: tnode.x, y: tnode.y, bScale: this.boardScaleFor(tt.gs.board, tt.peakRadius) };
+                return;
+            }
+        }
+
+        let cands = mv.liveTimelines();
+        if (mv.isHumanSubTurn()) cands = cands.filter(tl => mv.pendingIds.has(tl.id));
+        if (!cands.length) return;
+        let best = null, bd = Infinity, bnode = null;
+        cands.forEach(tl => {
+            const node = this.worldPos(mv.frontierTurn(tl), this.laneY(tl));
+            const sx = this.pan.x + w / 2 + this.zoom * node.x;
+            const sy = this.pan.y + h / 2 + this.zoom * node.y;
+            const d = Math.hypot(sx - w / 2, sy - h / 2);
+            if (d < bd) { bd = d; best = tl; bnode = node; }
+        });
+        if (best) {
+            this.focusTlId = best.id;
+            this.focusNode = { x: bnode.x, y: bnode.y, bScale: this.boardScaleFor(best.gs.board, best.peakRadius) };
+        }
+    }
+
+    _syncFocus() {
+        if (this.focusTlId === this._lastFocus) return;
+        this._lastFocus = this.focusTlId;
+        if (this.focusTlId !== null && !this.mv.awaitingPlayStart && this.mv.activeTimelineId !== this.focusTlId) {
+            this.mv.switchTimeline(this.focusTlId, -1);
+        }
+    }
+
+    _onScreen(node, w, h) {
+        const sx = this.pan.x + w / 2 + this.zoom * node.x;
+        const sy = this.pan.y + h / 2 + this.zoom * node.y;
+        const m = (this.BOARD_TARGET + this.LANE) * this.zoom;
+        return sx > -m && sx < w + m && sy > -m && sy < h + m;
+    }
+
+    drawHexPath(x, y, r) {
+        const ctx = this.ctx;
+        ctx.beginPath();
+        for (let i = 0; i < 6; i++) {
+            const a = (i * Math.PI / 3) - Math.PI / 2;
+            const px = x + r * Math.cos(a);
+            const py = y + r * Math.sin(a);
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+    }
+
+    // Smooth polyline through a node timeline (quadratic midpoint easing)
+    strokeSpline(ctx, pts, color, width) {
+        if (!pts || pts.length === 0) return;
+        ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+        ctx.beginPath();
+        if (pts.length === 1) { ctx.moveTo(pts[0].x, pts[0].y); ctx.lineTo(pts[0].x + 0.5, pts[0].y); ctx.stroke(); return; }
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length - 1; i++) {
+            const mx = (pts[i].x + pts[i + 1].x) / 2, my = (pts[i].y + pts[i + 1].y) / 2;
+            ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+        }
+        ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+        ctx.stroke();
+    }
+
+    // Curved branch edge with a small arrowhead at the child
+    curveEdge(ctx, x1, y1, x2, y2, color, width) {
+        ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = 'round';
+        const handle = Math.max(50, Math.abs(x2 - x1) * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.bezierCurveTo(x1 + handle, y1, x2 - handle, y2, x2, y2);
+        ctx.stroke();
+        const hl = 9;
+        ctx.beginPath();
+        ctx.moveTo(x2, y2); ctx.lineTo(x2 - hl, y2 - hl * 0.6);
+        ctx.moveTo(x2, y2); ctx.lineTo(x2 - hl, y2 + hl * 0.6);
+        ctx.stroke();
+    }
+
+    _roundRect(ctx, x, y, wd, ht, r) {
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.arcTo(x + wd, y, x + wd, y + ht, r);
+        ctx.arcTo(x + wd, y + ht, x, y + ht, r);
+        ctx.arcTo(x, y + ht, x, y, r);
+        ctx.arcTo(x, y, x + wd, y, r);
+        ctx.closePath();
+    }
+
+    // Full board at a scene position, drawn via the shared renderer
+    drawBoardAt(x, y, bScale, board, gs, interactive, hover) {
+        const ren = window.ren;
+        if (!ren || !board || !gs) return;
+        const ctx = this.ctx;
+        const half = this.BOARD_TARGET * 0.5;
+        ctx.save();
+        this.drawHexPath(x, y, half + 12);
+        ctx.fillStyle = interactive ? 'rgba(93,63,211,0.20)' : 'rgba(9,9,24,0.65)';
+        ctx.fill();
+        ctx.strokeStyle = interactive ? '#ffffff' : '#3a3a55';
+        ctx.lineWidth = interactive ? 3 : 1.5;
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(bScale, bScale);
+        ren.drawBoardInto(ctx, board, gs, { interactive, hover });
+        ctx.restore();
+    }
+
+    // Compact summary node for a past turn
+    drawSummaryNode(x, y, tl, snap) {
+        const ctx = this.ctx;
+        const r = this.NODE_R;
+        const players = tl.gs.players;
+        const leader = players[snap.leaderIdx];
+        this.drawHexPath(x, y, r);
+        ctx.fillStyle = snap.frozen ? '#2a2410' : '#0a0a18';
+        ctx.fill();
+        ctx.strokeStyle = snap.frozen ? '#f1c40f' : '#3a3a55';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.textAlign = 'center';
+        if (snap.frozen) { ctx.fillStyle = '#ffd700'; ctx.font = 'bold 12px Arial'; ctx.fillText('👑', x, y - r * 0.4); }
+        ctx.fillStyle = snap.frozen ? '#ffd700' : '#9b7fe8';
+        ctx.font = 'bold 11px Arial';
+        ctx.fillText(`T${tl.id}·${snap.turn}`, x, y + 2);
+        if (leader) {
+            ctx.fillStyle = leader.color;
+            ctx.font = 'bold 10px Arial';
+            ctx.fillText(`${snap.vps[snap.leaderIdx]} vp`, x, y + 15);
+        }
+        if (snap.splits > 0) { ctx.fillStyle = '#f1c40f'; ctx.font = 'bold 10px Arial'; ctx.fillText(`⚡${snap.splits}`, x, y - r - 4); }
+    }
+
+    // Off-screen live board reduced to a badge
+    drawLiveMini(x, y, tl, isPending) {
+        const ctx = this.ctx;
+        const r = this.NODE_R;
+        const players = tl.gs.players;
+        let li = 0; players.forEach((p, i) => { if ((p.victoryPoints || 0) > (players[li].victoryPoints || 0)) li = i; });
+        const leader = players[li];
+        this.drawHexPath(x, y, r);
+        ctx.fillStyle = '#1a1a2e'; ctx.fill();
+        ctx.strokeStyle = isPending ? '#a78bfa' : '#5d3fd3'; ctx.lineWidth = isPending ? 4 : 2; ctx.stroke();
+        ctx.textAlign = 'center'; ctx.fillStyle = '#fff'; ctx.font = 'bold 10px Arial';
+        ctx.fillText(`T${tl.id} LIVE`, x, y - 2);
+        if (leader) { ctx.fillStyle = leader.color; ctx.font = 'bold 10px Arial'; ctx.fillText(`${leader.victoryPoints || 0} vp`, x, y + 12); }
+    }
+
+    // Constant-size screen overlays above/below a live board: dice, tag, roll/end chip
+    drawBoardChrome(sx, sy, tl, isPending, isFocus) {
+        const ctx = this.ctx;
+        const gs = tl.gs;
+        const ren = window.ren;
+        const chpx = this.canvas.height;
+        const ds = 15;
+        // At deep zoom the board footprint runs past the viewport, so anchor the chrome to the
+        // board's edge but clamp it to stay on screen (HUD-like at extreme zoom).
+        const rawHalf = this.zoom * (this.BOARD_TARGET * 0.5);
+        const diceY = Math.max(30, sy - rawHalf - ds - 8);
+        const chipY = Math.min(chpx - 26, sy + rawHalf + 22);
+
+        // "What do I hold here?" — the current human player's resources on THIS board, drawn
+        // as a compact strip just left of the board (like the dice / roll chips). Only rendered
+        // for the selected board (drawBoardChrome is only called on selectedTlId) and only for
+        // live boards (frozen / historical boards never enter this._annot).
+        this.drawBoardResources(sx, sy, gs, rawHalf, diceY, chipY);
+
+        // Dice + roll/end controls belong to the CURRENT human player only. On a bot
+        // sub-turn they are hidden so a board can never be "ended" for a bot.
+        const humanTurn = this.mv.isHumanSubTurn();
+
+        if (humanTurn && gs.dice && (gs.hasRolled || gs.dice[0])) {
+            if (ren) {
+                ren.drawDiceToCtx(ctx, sx - ds - 3, diceY, gs.dice[0], ds);
+                ren.drawDiceToCtx(ctx, sx + 3, diceY, gs.dice[1], ds);
+            }
+        }
+
+        ctx.textAlign = 'center';
+        if (isPending && humanTurn) {
+            ctx.fillStyle = '#a78bfa'; ctx.font = 'bold 12px Arial';
+            ctx.fillText(`T${tl.id} · YOUR MOVE`, sx, diceY - 8);
+        } else if (isFocus) {
+            ctx.fillStyle = '#ffffff'; ctx.font = 'bold 11px Arial';
+            ctx.fillText(`T${tl.id} · LIVE`, sx, diceY - 8);
+        }
+
+        if (isPending && humanTurn) {
+            const inRobber = gs.movingRobber || gs.waitingToPickVictim;
+            const canRoll = !gs.hasRolled && !inRobber && gs.pendingRoads === 0 && !gs.winner;
+            const canEnd = gs.hasRolled && !inRobber && gs.pendingRoads === 0 &&
+                (gs.waitingForDiscards.length === 0) && !gs.winner;
+            let label = null, action = null;
+            if (canRoll) { label = 'ROLL'; action = 'roll'; }
+            else if (canEnd) { label = 'END TURN'; action = 'end'; }
+            if (label) {
+                const cw = label.length > 4 ? 100 : 74, ch = 30;
+                const cy = chipY;
+                ctx.fillStyle = action === 'roll' ? 'rgba(46,204,113,0.95)' : 'rgba(93,63,211,0.95)';
+                this._roundRect(ctx, sx - cw / 2, cy - ch / 2, cw, ch, 7);
+                ctx.fill();
+                ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+                ctx.fillStyle = '#fff'; ctx.font = 'bold 13px Arial';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(label, sx, cy + 1);
+                ctx.textBaseline = 'alphabetic';
+                this.chips.push({ x: sx, y: cy, w: cw, h: ch, tlId: tl.id, action });
+            }
+
+            // Cross-dimension robber: while this board is mid-robber (a human rolled a 7),
+            // offer to fling the robber at another full-view board instead of a local move.
+            if (gs.movingRobber && !this.mv.isRobberTeleport()) {
+                const label = 'SEND ROBBER';
+                const cw = 118, ch = 30;
+                const cy = chipY;
+                ctx.fillStyle = 'rgba(230,126,34,0.95)';
+                this._roundRect(ctx, sx - cw / 2, cy - ch / 2, cw, ch, 7);
+                ctx.fill();
+                ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+                ctx.fillStyle = '#fff'; ctx.font = 'bold 13px Arial';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(label, sx, cy + 1);
+                ctx.textBaseline = 'alphabetic';
+                this.chips.push({ x: sx, y: cy, w: cw, h: ch, tlId: tl.id, action: 'send-robber' });
+            }
+        }
+    }
+
+    // A compact vertical strip of the human's resource holdings, drawn just LEFT of a live
+    // board. Sits beside the board (like the dice / roll chips) rather than in the shared HUD,
+    // so moving between boards never changes what you're reading — each board shows its own hand.
+    drawBoardResources(sx, sy, gs, rawHalf, diceY, chipY) {
+        const ctx = this.ctx;
+        const mv = this.mv;
+        // Whose hand? The human's on this board; fall back to the current player for all-bot sims.
+        let me = null;
+        if (mv && mv.humanId !== null && mv.humanId !== undefined) me = gs.players[mv.humanId];
+        if (!me) me = gs.players[gs.currentPlayerIdx];
+        if (!me || !me.resources) return;
+
+        const RES = ['WOOD', 'BRICK', 'SHEEP', 'WHEAT', 'ORE'];
+        const isMobile = this.canvas && this.canvas.width < 768;
+        const cw = isMobile ? 46 : 58;      // strip width
+        const chh = isMobile ? 15 : 18;     // per-resource row height
+        const gap = 3;
+        const stripH = RES.length * chh + (RES.length - 1) * gap;
+        // Left of the board's edge, but clamped on-screen at deep zoom (board can exceed viewport).
+        const x = Math.max(8, sx - rawHalf - 8 - cw);
+        // Keep the strip within the visible chrome band (between the dice and the action chip).
+        const anchorY = (diceY + chipY) / 2;
+        let y = Math.max(diceY + 6, Math.min(anchorY - stripH / 2, chipY - stripH - 6));
+
+        ctx.save();
+        // backing plate
+        ctx.fillStyle = 'rgba(8,8,22,0.62)';
+        this._roundRect(ctx, x - 5, y - 5, cw + 10, stripH + 10, 8);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(122,92,224,0.45)'; ctx.lineWidth = 1; ctx.stroke();
+
+        ctx.textBaseline = 'middle';
+        for (const r of RES) {
+            const color = (typeof HEX_TYPES !== 'undefined' && HEX_TYPES[r]) ? HEX_TYPES[r].color : '#ccc';
+            const n = me.resources[r] || 0;
+            ctx.globalAlpha = n > 0 ? 1 : 0.30;
+            // colour swatch with resource initial
+            ctx.fillStyle = color;
+            this._roundRect(ctx, x, y, chh, chh, 4);
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(0,0,0,0.5)'; ctx.lineWidth = 1; ctx.stroke();
+            ctx.fillStyle = (r === 'SHEEP' || r === 'WHEAT') ? '#1a1a2e' : '#fff';
+            ctx.font = 'bold ' + (isMobile ? 9 : 10) + 'px Arial';
+            ctx.textAlign = 'center';
+            ctx.fillText(r[0], x + chh / 2, y + chh / 2 + 0.5);
+            // count
+            ctx.fillStyle = n > 0 ? '#fff' : '#777';
+            ctx.font = 'bold ' + (isMobile ? 10 : 12) + 'px Arial';
+            ctx.textAlign = 'left';
+            ctx.fillText(String(n), x + chh + 6, y + chh / 2 + 0.5);
+            ctx.globalAlpha = 1;
+            y += chh + gap;
+        }
+        ctx.restore();
+    }
+
+    // Recentre on the board that still needs the player
+    focusPending() {
+        const mv = this.mv;
+        const pending = mv.pendingList();
+        const target = pending.length > 0 ? pending[0] : mv.activeTimeline;
+        if (!target) return;
+        const w = this.canvas.width, h = this.canvas.height;
+        const node = this.worldPos(mv.frontierTurn(target), this.laneY(target));
+        this.zoom = Math.max(this.zoom, this.PLAY_ZOOM + 0.2);
+        this.pan.x = w / 2 - node.x * this.zoom;
+        this.pan.y = h / 2 - node.y * this.zoom;
+        this.followLive = false;
+        this.render();
+    }
+}
+
+
 // --- INPUT ---
 class InputHandler {
   constructor(canvas, board, gs, ren) {
@@ -3102,6 +4324,7 @@ class InputHandler {
     canvas.addEventListener('mousedown', e => this.down(e));
     canvas.addEventListener('mouseup', e => this.up(e));
     canvas.addEventListener('wheel', e => this.wheel(e), { passive: false });
+    canvas.addEventListener('mouseleave', () => { if (this.is5DView()) mvView.setPointer(0, 0, false); });
     
     // Touch Events
     canvas.addEventListener('touchstart', e => this.touchStart(e), { passive: false });
@@ -3110,6 +4333,36 @@ class InputHandler {
 
     // Prevent context menu on right click to allow for panning
     canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+    // Keyboard navigation for 5D Multiverse
+    window.addEventListener('keydown', e => this.handleKeydown(e));
+  }
+
+  handleKeydown(e) {
+    if (this.isAnyModalVisible()) return;
+    if (typeof multiverse === 'undefined' || !multiverse || !multiverse.is5D) return;
+
+    switch(e.key) {
+      case 'ArrowLeft': 
+        multiverse.navPrevTurn();
+        break;
+      case 'ArrowRight': 
+        multiverse.navNextTurn();
+        break;
+      case 'ArrowUp': 
+        if (e.shiftKey) multiverse.navParent();
+        else multiverse.navTimeline(-1);
+        break;
+      case 'ArrowDown': 
+        if (e.shiftKey) multiverse.navChild();
+        else multiverse.navTimeline(1);
+        break;
+      case 'Escape':
+        if (multiverse.isRobberTeleport && multiverse.isRobberTeleport()) {
+          if (multiverse.cancelRobberTeleport()) { if (typeof mvView !== 'undefined' && mvView) mvView.exitTargeting(); e.preventDefault(); }
+        }
+        break;
+    }
   }
 
   isAnyModalVisible() {
@@ -3151,19 +4404,25 @@ class InputHandler {
     if (e.touches.length === 1) {
         const dx = e.touches[0].clientX - this.lastMouse.x;
         const dy = e.touches[0].clientY - this.lastMouse.y;
-        this.ren.camera.x += dx;
-        this.ren.camera.y += dy;
+        if (this.is5DView()) mvView.panBy(dx, dy);
+        else { this.ren.camera.x += dx; this.ren.camera.y += dy; }
         this.lastMouse = { x: e.touches[0].clientX, y: e.touches[0].clientY };
         if (Math.hypot(dx, dy) > 5) this.dragMoved = true;
     } else if (e.touches.length === 2) {
         const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
         if (this.lastTouchDist > 0) {
             const ratio = dist / this.lastTouchDist;
-            const oldZoom = this.ren.camera.zoom;
-            // Removed heavy damping to allow for faster zooming on large boards
-            const newZoom = Math.min(Math.max(0.05, oldZoom * ratio), 3.0);
-            
-            this.ren.camera.zoom = newZoom;
+            if (this.is5DView()) {
+                const r = this.canvas.getBoundingClientRect();
+                const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left;
+                const my = (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top;
+                mvView.zoomAt(mx, my, ratio);
+            } else {
+                const oldZoom = this.ren.camera.zoom;
+                // Removed heavy damping to allow for faster zooming on large boards
+                const newZoom = Math.min(Math.max(0.05, oldZoom * ratio), 3.0);
+                this.ren.camera.zoom = newZoom;
+            }
         }
         this.lastTouchDist = dist;
         this.dragMoved = true;
@@ -3177,6 +4436,14 @@ class InputHandler {
     if (!this.dragMoved) {
         // Find hover manually since mousemove isn't firing constantly on touch
         const touch = e.changedTouches[0];
+        if (this.is5DView()) {
+            const pt = mvView.canvasPoint(touch);
+            const chip = mvView.pickChip(pt.cx, pt.cy);
+            if (chip) { this._handleChip(chip); return; }
+            if (mvView.isPlayContext(pt.cx, pt.cy)) { const g = this.getGameXY(touch); this.updateHover(g.x, g.y); this.click(); return; }
+            mvView.selectAt(pt.cx, pt.cy);
+            return;
+        }
         const { x, y } = this.getGameXY(touch);
         this.updateHover(x, y);
         this.click();
@@ -3206,17 +4473,29 @@ class InputHandler {
     });
   }
 
+  is5DView() {
+    return (typeof multiverse !== 'undefined' && multiverse && multiverse.is5D &&
+            typeof mvView !== 'undefined' && mvView);
+  }
+
   move(e) {
     if (this.isAnyModalVisible()) { this.hover = null; return; }
     if (this.isDragging) {
       const dx = e.clientX - this.lastMouse.x;
       const dy = e.clientY - this.lastMouse.y;
-      this.ren.camera.x += dx;
-      this.ren.camera.y += dy;
+      if (this.is5DView()) mvView.panBy(dx, dy);
+      else { this.ren.camera.x += dx; this.ren.camera.y += dy; }
       this.lastMouse = { x: e.clientX, y: e.clientY };
       if (Math.hypot(dx, dy) > 2) this.dragMoved = true;
     }
 
+    if (this.is5DView()) {
+      const pt = mvView.canvasPoint(e);
+      mvView.setPointer(pt.cx, pt.cy, true);
+      if (mvView.isPlayContext(pt.cx, pt.cy)) { const g = this.getGameXY(e); this.updateHover(g.x, g.y); }
+      else this.hover = null;
+      return;
+    }
     const { x, y } = this.getGameXY(e);
     this.updateHover(x, y);
   }
@@ -3233,23 +4512,80 @@ class InputHandler {
     if (this.isAnyModalVisible()) return;
     if (!this.isDragging) return;
     this.isDragging = false;
-    if (!this.dragMoved) {
-        this.click();
+    if (this.dragMoved) return;
+
+    if (this.is5DView()) {
+      const pt = mvView.canvasPoint(e);
+      // Cross-dimension robber strike owns the pointer while it is armed.
+      if (multiverse.isRobberTeleport && multiverse.isRobberTeleport()) {
+        const armed = multiverse.robberTeleport;
+        if (armed.pendingTargetTlId != null) {
+          // A destination is chosen: you must now place the robber on it. Board-hopping is
+          // disabled; clicking the target's hexes drops it (steal + split). Esc aborts a
+          // not-yet-forked (live) target; a past fork must be completed.
+          if (this.gs.pendingIncomingRobber && mvView.isPlayContext(pt.cx, pt.cy)) {
+            this.click();
+            if (!multiverse.isRobberTeleport()) mvView.exitTargeting(); // committed -> resume normal view
+          }
+          return;
+        }
+        // Selection step: pick a destination board (full board preferred, any node as fallback).
+        const fn = mvView.pickFullNode(pt.cx, pt.cy);
+        if (fn) {
+          if (multiverse.chooseRobberTarget(fn.tlId, fn.snapIdx)) {
+            mvView.focusOnLive(multiverse.robberTeleport.pendingTargetTlId);
+          }
+          return;
+        }
+        const nd = mvView.pickNode(pt.cx, pt.cy);
+        if (nd) multiverse.chooseRobberTarget(nd.tlId, nd.snapIdx);
+        return;                       // empty space: keep the strike armed (press Esc to abort)
+      }
+      const chip = mvView.pickChip(pt.cx, pt.cy);
+      if (chip) { this._handleChip(chip); return; }
+      if (mvView.isPlayContext(pt.cx, pt.cy)) { this.click(); return; }
+      mvView.selectAt(pt.cx, pt.cy);
+      return;
+    }
+    this.click();
+  }
+
+  // On-canvas per-board roll / end-turn chip: focus that timeline, then act
+  _handleChip(chip) {
+    const tl = multiverse.getTimelinesById(chip.tlId);
+    if (!tl) return;
+    multiverse.switchTimeline(chip.tlId, -1);
+    const g = tl.gs;
+    if (chip.action === 'roll') {
+      if (g.currentPlayerIdx === gameSync.localPlayerId && !g.currentPlayer.isBot && !g.hasRolled && !g.movingRobber) {
+        g.rollDice();
+        if (gameSync.isMultiplayer) gameSync.update(g, true);
+      }
+    } else if (chip.action === 'end') {
+      multiverse.endGlobalTurn();
+    } else if (chip.action === 'send-robber') {
+      if (multiverse.beginRobberTeleport()) mvView.enterTargeting();
     }
   }
 
   wheel(e) {
     if (this.isAnyModalVisible()) return;
     e.preventDefault();
-    
     const delta = -e.deltaY;
+
+    if (this.is5DView()) {
+      const pt = mvView.canvasPoint(e);
+      mvView.zoomAt(pt.cx, pt.cy, Math.exp(delta * 0.0015));
+      return;
+    }
+
     const oldZoom = this.ren.camera.zoom;
-    
+
     // Smooth multiplicative zoom that respects scroll wheel speed
     // 0.0015 provides a good balance between speed and precision
     const zoomFactor = Math.exp(delta * 0.0015);
     const newZoom = Math.min(Math.max(0.05, oldZoom * zoomFactor), 3.0);
-    
+
     // Zoom towards mouse position
     const r = this.canvas.getBoundingClientRect();
     const mx = e.clientX - r.left - this.canvas.width / 2;
@@ -3261,8 +4597,13 @@ class InputHandler {
     this.ren.camera.zoom = newZoom;
   }
 
+
   async click() {
     if(!this.gs || this.gs.currentPlayer.isBot || !this.hover) return;
+    if(this.gs.isHistorical) {
+        showToast("Access Denied: Cannot modify historical reality. Switch to 'LIVE' turn.", "warning");
+        return;
+    }
 
     // AUTHORITY CHECK: Only the player whose turn it is can click to build/move
     if (this.gs.currentPlayerIdx !== gameSync.localPlayerId) {
@@ -3271,7 +4612,18 @@ class InputHandler {
     
     // Block interaction if any modal is active
     if (this.isAnyModalVisible()) return;
-    
+
+    // 5D cross-dimension robber: this board is receiving a robber from another timeline.
+    // The first free-hex click drops it, steals, and (for a live target) fractures reality.
+    if (this.gs.pendingIncomingRobber) {
+        if (this.hover.type === 'hex' && !this.gs.robberHexIds.includes(this.hover.id)) {
+            multiverse.commitRobberTeleport(this.hover.id);
+        } else if (this.hover.type === 'hex') {
+            this.gs.log('The incoming robber must land on a hex that has no robber.');
+        }
+        return;
+    }
+
     let stateChanged = false;
     if(this.gs.movingRobber) {
         if(this.hover.type==='hex') {
@@ -3378,7 +4730,8 @@ function updateMenuOptions() {
   const limits = { '1': 8, '2': 15, '3': 25, '4': 35, '5': 50, '19': 100, '20': 100 };
   const playerCap = { '1': 3, '2': 4, '3': 6, '4': 8, '5': 10, '19': 38, '20': 40 };
 
-  const isExpSolo = (gmSolo && gmSolo.value === 'Expanding Board (Experimental)');
+  const comboExpOn = (gmSolo && gmSolo.value === 'combo' && document.getElementById('comboExpSolo')?.checked);
+  const isExpSolo = (gmSolo && (gmSolo.value === 'Expanding Board (Experimental)' || comboExpOn));
   const isExpHost = (gmHost && gmHost.value === 'Expanding Board (Experimental)');
 
   // Solo limits
@@ -3447,6 +4800,15 @@ function updateMenuOptions() {
   const brDiscardH = document.getElementById('brDiscardHost');
   const brDiscardValH = document.getElementById('brDiscardValueHost');
   if (brDiscardH && brDiscardValH) brDiscardValH.innerText = brDiscardH.value;
+
+  // 5D split chance label (floor is enforced by the slider's min=20)
+  const scS = document.getElementById('splitChanceSolo');
+  const scValS = document.getElementById('splitChanceValueSolo');
+  if (scS && scValS) scValS.innerText = scS.value;
+  // 5D robber chaos label
+  const rcS = document.getElementById('robberChaosSolo');
+  const rcValS = document.getElementById('robberChaosValueSolo');
+  if (rcS && rcValS) rcValS.innerText = rcS.value;
 }
 
 if (boardSolo) boardSolo.onchange = updateMenuOptions;
@@ -3463,6 +4825,10 @@ document.getElementById('brGraceSolo').oninput = updateMenuOptions;
 document.getElementById('brGraceHost').oninput = updateMenuOptions;
 document.getElementById('brDiscardSolo').oninput = updateMenuOptions;
 document.getElementById('brDiscardHost').oninput = updateMenuOptions;
+const splitChanceSoloEl = document.getElementById('splitChanceSolo');
+if (splitChanceSoloEl) splitChanceSoloEl.oninput = updateMenuOptions;
+const robberChaosSoloEl = document.getElementById('robberChaosSolo');
+if (robberChaosSoloEl) robberChaosSoloEl.oninput = updateMenuOptions;
 
 // Toggle board size visibility based on game mode
 const gmSolo = document.getElementById('gameModeSolo');
@@ -3478,22 +4844,40 @@ const brHostOptions = document.getElementById('brOptionsHost');
 
 function updateModeVisibility() {
     if (gmSolo && bsSoloGroup && eiSoloGroup && edSoloGroup && brSoloOptions) {
+        const isCombo = (gmSolo.value === 'combo');
         const isExp = (gmSolo.value === 'Expanding Board (Experimental)');
         const isBR = (gmSolo.value === 'Battle Royale');
-        bsSoloGroup.style.display = (isExp || isBR) ? 'none' : 'block';
-        eiSoloGroup.style.display = isExp ? 'block' : 'none';
-        edSoloGroup.style.display = isExp ? 'block' : 'none';
-        brSoloOptions.style.display = isBR ? 'block' : 'none';
-        
+        const is5D = (gmSolo.value === '5D Multiverse');
+
+        const comboGroup = document.getElementById('comboOptionsSolo');
+        if (comboGroup) comboGroup.style.display = isCombo ? 'block' : 'none';
+
+        // Under "combo", the effective layers come from the checkboxes; otherwise from the single mode.
+        let eff5D = is5D, effBR = isBR, effExp = isExp;
+        if (isCombo) {
+            eff5D = !!document.getElementById('combo5DSolo')?.checked;
+            effBR = !!document.getElementById('comboBRSolo')?.checked;
+            effExp = !!document.getElementById('comboExpSolo')?.checked;
+        }
+
+        // Board Size: shown for 5D (incl. combos) and Standard; hidden for pure Expanding and pure BR.
+        // 5D + BR keeps the selector (a biggish board that still shrinks is the point).
+        bsSoloGroup.style.display = (effExp || (effBR && !eff5D)) ? 'none' : 'block';
+        eiSoloGroup.style.display = effExp ? 'block' : 'none';
+        edSoloGroup.style.display = effExp ? 'block' : 'none';
+        brSoloOptions.style.display = effBR ? 'block' : 'none';
+        const fdSoloOptions = document.getElementById('fiveDOptionsSolo');
+        if (fdSoloOptions) fdSoloOptions.style.display = eff5D ? 'block' : 'none';
+
         if (isBR) {
-            // Battle Royale radius is fixed at 20 (Apocalypse)
+            // Pure Battle Royale radius is fixed at 20 (Apocalypse) with a full 40-player lobby.
             document.getElementById('aiCount').value = "39";
         }
-        
+
         const wpInput = document.getElementById('winPointsSolo');
         const wpValue = document.getElementById('winPointsValueSolo');
         if (wpInput) {
-            wpInput.min = isExp ? "14" : "3";
+            wpInput.min = effExp ? "14" : "3";
             if (parseInt(wpInput.value) < parseInt(wpInput.min)) {
                 wpInput.value = wpInput.min;
                 if (wpValue) wpValue.innerText = wpInput.value;
@@ -3526,6 +4910,23 @@ function updateModeVisibility() {
 
 if (gmSolo) gmSolo.onchange = () => { updateModeVisibility(); updateMenuOptions(); };
 if (gmHost) gmHost.onchange = () => { updateModeVisibility(); updateMenuOptions(); };
+
+// Custom Combo: Battle Royale and Expanding Board are mutually exclusive (shrink vs grow).
+// Ticking one greys the other out; both remain independently combinable with 5D.
+(function wireComboCheckboxes() {
+    const c5 = document.getElementById('combo5DSolo');
+    const cBR = document.getElementById('comboBRSolo');
+    const cExp = document.getElementById('comboExpSolo');
+    if (!c5 || !cBR || !cExp) return;
+    const apply = () => {
+        cExp.disabled = cBR.checked;
+        cBR.disabled = cExp.checked;
+        if (cBR.checked && cExp.checked) cExp.checked = false; // safety
+        updateModeVisibility();
+        updateMenuOptions();
+    };
+    [c5, cBR, cExp].forEach(c => { c.onchange = apply; });
+})();
 
 updateMenuOptions();
 updateModeVisibility();
@@ -3661,6 +5062,8 @@ function setupTradeUI() {
     
     buyDevBtn.disabled = !p.canAfford(COSTS.DEV_CARD) || gs.devCardDeck.length === 0 || !gs.hasRolled;
     buyDevBtn.style.opacity = buyDevBtn.disabled ? '0.5' : '1.0';
+    // Development cards are disabled in 5D Multiverse — hide the button entirely.
+    buyDevBtn.style.display = gs.devCardsDisabled ? 'none' : '';
 
     // Bank Trade UI Reset
     tradeGiveContainer.innerHTML = '';
@@ -3730,7 +5133,11 @@ function setupTradeUI() {
 }
 
 function setupDevCardUI() {
-    if (!gs || gs.currentPlayerIdx !== gameSync.localPlayerId) {
+    if (!gs || gs.devCardsDisabled) {
+        devCardContainer.style.display = 'none';
+        return;
+    }
+    if (gs.currentPlayerIdx !== gameSync.localPlayerId) {
         devCardContainer.style.display = 'none';
         return;
     }
@@ -3956,9 +5363,9 @@ function resize() {
 }
 window.addEventListener('resize', resize); resize();
 
-let board, players, gs, ren, inp;
-let lastGameConfig = null;
-let isOnlyBotsMode = false;
+var board, players, gs, ren, inp, multiverse, tgRen, mvView;
+var lastGameConfig = null;
+var isOnlyBotsMode = false;
 
 // --- ONLINE: FIREBASE SYNC ---
 class GameSync {
@@ -4323,8 +5730,8 @@ function resetGame(config) {
   isOnlyBotsMode = config.onlyBots;
   let { aiCount, boardRadius, winPoints, friendlyRobber, multiRobber, aiDifficulty, onlyBots, gameMode, expansionInterval, desertNewChance, desertDecayChance, brShrinkInterval, brGraceRotations, brDiscardLimit } = config;
   
-  // Enforce minimum 14 VP for Expanding Board
-  if (gameMode === 'Expanding Board (Experimental)' && winPoints < 14) {
+  // Enforce minimum 14 VP for Expanding Board (incl. 5D + Expanding combos)
+  if (isExpMode(gameMode) && winPoints < 14) {
       winPoints = 14;
   }
 
@@ -4337,7 +5744,13 @@ function resetGame(config) {
   const ruleWinEl = document.getElementById('ruleWinPoints');
   const ruleRobberEl = document.getElementById('ruleRobber7');
   
-  if (gameMode === 'Battle Royale') {
+  if (isBRMode(gameMode) && is5DMode(gameMode)) {
+      // 5D + Battle Royale: boards shrink & freeze on center-reach; 5D's no-discard rule wins
+      ruleWinEl.innerHTML = `<strong>Victory:</strong> Win timelines by surviving the shrink to the Center; take the majority of boards.`;
+      if (ruleRobberEl) {
+          ruleRobberEl.innerHTML = `<strong>The Robber (7):</strong> A 7 trembles reality and may split timelines (no hand limit). The map shrinks each rotation.`;
+      }
+  } else if (isBRMode(gameMode)) {
       ruleWinEl.innerHTML = `<strong>Victory:</strong> Reach the Center (Ring 0-1).`;
       if (ruleRobberEl) {
           ruleRobberEl.innerHTML = `<strong>The Robber (7):</strong> If you roll a 7, everyone with >${brDiscardLimit} cards must discard half. Then move the robber & steal.`;
@@ -4384,8 +5797,46 @@ function resetGame(config) {
 
   gs = new GameState(board, players, winPoints, friendlyRobber, aiDifficulty, multiRobber, gameMode, expansionInterval, desertNewChance, desertDecayChance, brShrinkInterval, brGraceRotations, brDiscardLimit);
   gs.started = true;
+  
+  if (is5DMode(gameMode)) {
+      multiverse = new MultiverseManager(gs, config);
+      // No top guide pill in the unified view; the turn indicator + on-canvas tags cover it.
+      const mvHud = document.getElementById('mv-hud');
+      if (mvHud) mvHud.style.display = 'none';
+      // drawUI (which normally reveals this) isn't part of the unified canvas render,
+      // so surface Abandon explicitly for 5D.
+      const gab = document.getElementById('gameAbandonBtn');
+      if (gab) gab.style.display = 'block';
+      // Development cards are disabled in 5D: hide the buy button and any card tray up front so they
+      // never flash between boards while the unified view is driving many timelines at once.
+      const bdb5d = document.getElementById('buyDevBtn');
+      if (bdb5d) bdb5d.style.display = 'none';
+      const dcc5d = document.getElementById('dev-card-container');
+      if (dcc5d) dcc5d.style.display = 'none';
+  } else {
+      multiverse = null;
+      const mvHud = document.getElementById('mv-hud');
+      if (mvHud) mvHud.style.display = 'none';
+      // Restore the (mode-legal) dev-card UI for non-5D games.
+      const bdb = document.getElementById('buyDevBtn');
+      if (bdb) bdb.style.display = '';
+  }
+
   ren = new CanvasRenderer(canvas, board);
   inp = new InputHandler(canvas, board, gs, ren);
+
+  // The unified 5D view owns the main canvas; retire the old grid overlay button.
+  const _vtb = document.getElementById('viewTimelineBtn');
+  if (_vtb) _vtb.style.display = 'none';
+  mvView = is5DMode(gameMode) ? new MultiverseViewRenderer(canvas, multiverse) : null;
+  tgRen = null;
+  const _rcb = document.getElementById('resetCamBtn');
+  if (_rcb) _rcb.innerText = mvView ? '⌖ Recenter on Live' : 'Reset View';
+  // Showcase "Full Tree" toggle only applies to the unified 5D view.
+  const _ftw = document.getElementById('fullTreeToggleWrap');
+  const _ftc = document.getElementById('toggleFullTree');
+  if (_ftw) _ftw.style.display = mvView ? 'flex' : 'none';
+  if (_ftc) _ftc.checked = false;
   setupTradeUI();
 
   menuOverlay.style.display = 'none';
@@ -4520,7 +5971,23 @@ document.querySelectorAll('.back-btn').forEach(btn => {
 const startSoloBtn = document.getElementById('startSoloBtn');
 if (startSoloBtn) {
     startSoloBtn.onclick = () => {
-        const gm = document.getElementById('gameModeSolo').value;
+        const gmRaw = document.getElementById('gameModeSolo').value;
+        // A "combo" collapses to a composite gameMode string ('5D Multiverse + Battle Royale'),
+        // otherwise the mode is used verbatim. Single modes are unchanged, so the engine treats a
+        // combo exactly like the base modes it is built from (see the isXMode() helpers).
+        let gm = gmRaw;
+        if (gmRaw === 'combo') {
+            const tokens = [];
+            if (document.getElementById('combo5DSolo')?.checked) tokens.push(MODE.D5);
+            if (document.getElementById('comboBRSolo')?.checked) tokens.push(MODE.BR);
+            if (document.getElementById('comboExpSolo')?.checked) tokens.push(MODE.EXP);
+            if (!tokens.length) {
+                showToast("Pick at least one mode to combine.", "error");
+                return;
+            }
+            gm = tokens.join(' + ');
+        }
+        const cfg5D = is5DMode(gm), cfgBR = isBRMode(gm), cfgExp = isExpMode(gm);
         const config = {
             aiCount: parseInt(document.getElementById('aiCount').value),
             gameMode: gm,
@@ -4530,8 +5997,12 @@ if (startSoloBtn) {
             brShrinkInterval: parseInt(document.getElementById('brShrinkIntervalSolo').value),
             brGraceRotations: parseInt(document.getElementById('brGraceSolo').value),
             brDiscardLimit: parseInt(document.getElementById('brDiscardSolo').value),
-            boardRadius: (gm === 'Battle Royale') ? 20 : (gm === 'Expanding Board (Experimental)' ? 2 : parseInt(document.getElementById('boardSizeSolo').value)),
+            // Pure BR fixes the map at 20; Expanding (alone or with 5D) starts small (2);
+            // every other case (Standard, 5D, 5D+BR) honours the Board Size selector.
+            boardRadius: (cfgBR && !cfg5D) ? 20 : (cfgExp) ? 2 : parseInt(document.getElementById('boardSizeSolo').value),
             winPoints: parseInt(document.getElementById('winPointsSolo').value),
+            splitChance: parseInt(document.getElementById('splitChanceSolo').value, 10),
+            robberChaos: parseInt(document.getElementById('robberChaosSolo').value, 10) || 0,
             friendlyRobber: document.getElementById('friendlyRobberSolo').checked,
             multiRobber: document.getElementById('multiRobberSolo').checked,
             aiDifficulty: document.getElementById('aiDifficulty').value,
@@ -4542,6 +6013,12 @@ if (startSoloBtn) {
         gameSync.isMultiplayer = false; 
         gameSync.isHost = true;
         gameSync.matchId = null;
+
+        // 5D (incl. combos) supports any board size (bigger boards unlock more players via the cap
+        // in updateMenuOptions). Warn on the heavy end: every split clones the FULL board state.
+        if (cfg5D && config.boardRadius >= 5) {
+            showToast("🌌 Large 5D board: every timeline split clones the whole board — Colossal/Hell multiverses run heavy.", "info");
+        }
 
         resetGame(config);
     };
@@ -4572,7 +6049,7 @@ if (createMatchBtn) {
             brShrinkInterval: parseInt(document.getElementById('brShrinkIntervalHost').value),
             brGraceRotations: parseInt(document.getElementById('brGraceHost').value),
             brDiscardLimit: parseInt(document.getElementById('brDiscardHost').value),
-            boardRadius: (gm === 'Battle Royale') ? 20 : (gm === 'Expanding Board (Experimental)' ? 2 : parseInt(document.getElementById('boardSizeHost').value)),
+            boardRadius: (gm === 'Battle Royale') ? 20 : (gm === 'Expanding Board (Experimental)') ? 2 : parseInt(document.getElementById('boardSizeHost').value),
             winPoints: parseInt(document.getElementById('winPointsHost').value),
             friendlyRobber: document.getElementById('friendlyRobberHost').checked,
             multiRobber: document.getElementById('multiRobberHost').checked,
@@ -4679,7 +6156,7 @@ startGameBtn.onclick = async () => {
     brShrinkInterval: parseInt(document.getElementById('brShrinkIntervalHost').value),
     brGraceRotations: parseInt(document.getElementById('brGraceHost').value),
     brDiscardLimit: parseInt(document.getElementById('brDiscardHost').value),
-    boardRadius: (gm === 'Expanding Board (Experimental)') ? 2 : parseInt(document.getElementById('boardSizeHost').value),
+    boardRadius: (gm === 'Expanding Board (Experimental)' || gm === '5D Multiverse') ? 2 : parseInt(document.getElementById('boardSizeHost').value),
     winPoints: parseInt(document.getElementById('winPointsHost').value),
     friendlyRobber: document.getElementById('friendlyRobberHost').checked,
     multiRobber: document.getElementById('multiRobberHost').checked,
@@ -4714,11 +6191,14 @@ document.getElementById('newGameBtn').onclick = () => {
 const handleAbandon = async () => {
     if (confirm(gameSync.isHost ? "Are you sure? This will end the game for everyone!" : "Are you sure you want to leave?")) {
         // Record as a loss if it's a game we're currently in
-        if (gs && !gs.winner) {
+        if (gs && !gs.winner && !is5DMode(gs.gameMode)) {
             recordGameResult(gs);
         }
         
         await gameSync.abandonMatch();
+        // Tear down the 5D multiverse so a fresh game starts clean (not the old timelines).
+        if (typeof multiverse !== 'undefined') multiverse = null;
+        if (typeof mvView !== 'undefined') mvView = null;
         gs = null;
         gameInterface.style.display = 'none';
         menuOverlay.style.display = 'flex';
@@ -4805,23 +6285,146 @@ document.getElementById('refreshGamesBtn').onclick = refreshGameBrowser;
 // --- Game Execution ---
 
 rollBtn.onclick = async () => { 
+  // 5D: master ROLL rolls the dice on every pending human board at once.
+  if (typeof multiverse !== 'undefined' && multiverse && multiverse.is5D) {
+    multiverse.rollAllPending();
+    return;
+  }
   if(gs && !gs.currentPlayer.isBot && !gs.hasRolled && !gs.movingRobber) {
     gs.rollDice(); 
     if(gameSync.isMultiplayer) await gameSync.update(gs, true);
   }
 };
 endBtn.onclick = async () => { 
+  // 5D: master END finishes every pending human board that is ready to end.
+  if (typeof multiverse !== 'undefined' && multiverse && multiverse.is5D) {
+    multiverse.completeAllPending();
+    return;
+  }
   if(gs && !gs.currentPlayer.isBot && gs.hasRolled && !gs.movingRobber) {
     gs.nextTurn(); 
     if(gameSync.isMultiplayer) await gameSync.update(gs, true);
   }
 };
-document.getElementById('resetCamBtn').onclick = () => { if(ren) { ren.camera = { x: 0, y: 0, zoom: 1.0 }; } };
+document.getElementById('nav-left').onclick = () => { 
+    if(typeof multiverse !== 'undefined' && multiverse) multiverse.navPrevTurn(); 
+};
+document.getElementById('nav-right').onclick = () => { 
+    if(typeof multiverse !== 'undefined' && multiverse) multiverse.navNextTurn(); 
+};
+document.getElementById('nav-up').onclick = () => { 
+    if(typeof multiverse !== 'undefined' && multiverse) multiverse.navTimeline(-1); 
+};
+document.getElementById('nav-down').onclick = () => { 
+    if(typeof multiverse !== 'undefined' && multiverse) multiverse.navTimeline(1); 
+};
+
+document.getElementById('resetCamBtn').onclick = () => {
+    if (mvView && multiverse && multiverse.is5D) { mvView.focusPending(); }
+    else if (ren) { ren.camera = { x: 0, y: 0, zoom: 1.0 }; }
+};
+
+// --- 5D Multiverse UI (unified view lives on the main canvas) ---
+const _viewTlBtn = document.getElementById('viewTimelineBtn');
+if (_viewTlBtn) _viewTlBtn.onclick = () => { if (mvView) mvView.focusPending(); };
+
+document.getElementById('closeTimelineBtn').onclick = () => {
+    document.getElementById('timeline-tree-panel').style.display = 'none';
+};
+
+const nextPendingBtn = document.getElementById('nextPendingBtn');
+if (nextPendingBtn) {
+    nextPendingBtn.onclick = () => {
+        if (typeof multiverse !== 'undefined' && multiverse && multiverse.is5D) {
+            multiverse.gotoNextPendingBoard(false);
+            if (mvView) mvView.focusPending();
+        }
+    };
+}
+
+const mvRecenterBtn = document.getElementById('mv-recenterBtn');
+if (mvRecenterBtn) {
+    mvRecenterBtn.onclick = () => { if (mvView) mvView.focusPending(); };
+}
+
+// Showcase toggle: render every timeline node as a full board so the whole multiverse
+// tree can be read at a glance (bypasses the zoom / on-screen / per-frame caps).
+const toggleFullTree = document.getElementById('toggleFullTree');
+if (toggleFullTree) {
+    toggleFullTree.onchange = () => {
+        if (mvView) mvView.showAllFull = !!toggleFullTree.checked;
+    };
+}
+
+function updateTimelineStats() {
+    if (!multiverse) return;
+    const stats = document.getElementById('mv-stats');
+    if (stats) {
+        const live = multiverse.liveTimelines().length;
+        stats.innerText = `Turn ${multiverse.turnNumber} · ${multiverse.timelines.length} timelines (${live} live) · Splits: ${multiverse.stats.splits}/${multiverse.stats.sevens} sevens (${multiverse.splitChance}%)`;
+    }
+    const winbar = document.getElementById('mv-winbar');
+    if (winbar) {
+        const counts = multiverse.winCounts();
+        const need = multiverse.majorityNeeded();
+        const players = multiverse.timelines[0].gs.players;
+        const parts = Object.entries(counts)
+            .sort((a, b) => b[1] - a[1])
+            .map(([id, c]) => `${players[id] ? players[id].name : id} ${c}/${need}`);
+        winbar.innerText = parts.length
+            ? `Dominion: ${parts.join('  •  ')}  —  ${multiverse.champion ? multiverse.champion.name + ' rules the Multiverse!' : 'need ' + need + ' to win'}`
+            : `Dominion: no timeline resolved yet — first to control ${need} of ${multiverse.timelines.length} wins`;
+    }
+}
+
+// Persistent in-game 5D status bar
+function updateMultiverseHud(mv) {
+    const hud = document.getElementById('mv-hud');
+    if (!hud || !mv) return;
+    if (hud.style.display === 'none') return;
+
+    const text = document.getElementById('mv-hud-text');
+    const pendingBtn = document.getElementById('nextPendingBtn');
+    const viewBtn = document.getElementById('viewTimelineBtn');
+    if (text) {
+        const gsRef = mv.timelines[0].gs;
+        const actor = gsRef.players[mv.activePlayerIdx];
+        if (mv.awaitingPlayStart) {
+            text.innerText = '🌌 5D MULTIVERSE · Initial placements on the Prime Timeline';
+        } else if (mv.finished) {
+            text.innerText = `🌌 5D MULTIVERSE · Champion: ${mv.champion ? mv.champion.name : '—'}`;
+        } else {
+            const total = mv.timelines.length;
+            const live = mv.liveTimelines().length;
+            text.innerText = `🌌 Turn ${mv.turnNumber} · ${actor ? actor.name : '?'} · Timelines ${live} live/${total} · Boards left this sub-turn: ${mv.pendingIds.size}`;
+        }
+    }
+    if (pendingBtn) {
+        const humanTurn = mv.isHumanSubTurn();
+        pendingBtn.style.display = (humanTurn && mv.pendingIds.size > 0) ? 'inline-block' : 'none';
+        pendingBtn.innerText = `Next Board (${mv.pendingIds.size}) ➜`;
+    }
+    if (viewBtn) {
+        const awaiting = mv.pendingIds.size > (mv.isHumanSubTurn() && mv.pendingIds.has(mv.activeTimelineId) ? 1 : 0);
+        viewBtn.classList.toggle('mv-alert', !mv.finished && mv.isHumanSubTurn() && awaiting);
+    }
+}
+
+function updateTimelineTreeUI() {
+    // The unified view re-renders every animation frame from loop(); nothing to
+    // draw here. Keep this a cheap stats refresh (also avoids render() recursion
+    // through MultiverseManager.refreshTimelineUI -> switchTimeline).
+    updateTimelineStats();
+}
 
 // Handle accidental disconnects for guests
 window.addEventListener('beforeunload', (e) => {
+    // 5D Multiverse is an unsaved solo sandbox: don't nag or record a loss on refresh —
+    // a plain reload should just return to the menu.
+    const is5DSolo = gs && is5DMode(gs.gameMode) && !gameSync.isMultiplayer;
+
     // 1. Only warn and record if there is an ongoing game with human players
-    if (gs && gs.started && !gs.winner) {
+    if (gs && gs.started && !gs.winner && !is5DSolo) {
         const hasHuman = gs.players.filter(p => p.id !== -1).some(p => !p.isBot);
         if (hasHuman) {
             // Logic for marking statistics as a loss, fulfilling the "same as abandoning" requirement
@@ -4881,18 +6484,27 @@ window.addEventListener('beforeunload', (e) => {
 function loop() {
   requestAnimationFrame(loop);
   if (!gs) {
-      // Keep UI elements hidden if no game is active
       gameInterface.style.display = 'none';
       return;
   }
-  ren.render(gs, inp.hover);
+
+  // 5D Auto-Advancement logic for bot turns
+  if (typeof multiverse !== 'undefined' && multiverse && multiverse.is5D) {
+      multiverse.update();
+      // Unified surface draws every board + the branching graph on the main canvas
+      if (mvView) mvView.render();
+      else ren.render(gs, inp.hover);
+  } else {
+      ren.render(gs, inp.hover);
+  }
 
   const isHumanTurn = gs.currentPlayerIdx === gameSync.localPlayerId && !gs.currentPlayer.isBot;
   const inRobberActions = gs.movingRobber || gs.waitingToPickVictim;
   const inDiscardActions = gs.waitingForDiscards.length > 0;
   const isWinning = gs.winner !== null;
+  const is5DView = (typeof multiverse !== 'undefined' && multiverse && multiverse.is5D);
 
-  // Update turn indicator UI
+  // Update turn indicator UI (kept in 5D; it reflects the focused board's active player)
   const turnIndicator = document.getElementById('turn-indicator');
   const turnText = document.getElementById('turn-text');
   const turnDot = document.getElementById('turn-color-dot');
@@ -4918,14 +6530,28 @@ function loop() {
   const resources = ['WOOD', 'BRICK', 'SHEEP', 'WHEAT', 'ORE'];
 
   const canTradeBank = isHumanTurn && resources.some(r => gs.currentPlayer.resources[r] >= gs.getTradeRate(gs.currentPlayer, r));
-  const canTradePlayer = isHumanTurn && Object.values(gs.currentPlayer.resources).some(v => v > 0);
+  const canTradePlayer = isHumanTurn && Object.values(gs.currentPlayer.resources).some(v => v > 0) && !is5DMode(gs.gameMode);
 
-  rollBtn.disabled = gs.phase!=='PLAY' || !isHumanTurn || gs.hasRolled || inRobberActions || inTradeActions || inDiscardActions || isWinning || gs.pendingRoads > 0;
-  endBtn.disabled = gs.phase!=='PLAY' || !isHumanTurn || !gs.hasRolled || inRobberActions || inTradeActions || inDiscardActions || isWinning || gs.pendingRoads > 0;
-  bankTradeBtn.disabled = !canTradeBank || gs.phase!=='PLAY' || !isHumanTurn || !gs.hasRolled || inRobberActions || isTradingWithBank || isProposingTrade || inDiscardActions || isWinning || gs.pendingRoads > 0;
-  tradeBtn.disabled = !canTradePlayer || gs.phase!=='PLAY' || !isHumanTurn || !gs.hasRolled || inRobberActions || isProposingTrade || isTradingWithBank || inDiscardActions || isWinning || gs.pendingRoads > 0;
+  const isHistorical = gs.isHistorical === true;
+  // In 5D the bottom buttons are MASTER controls acting across every pending human board;
+  // individually-playing a board still works through its on-canvas ROLL / END chips.
+  if (is5DView) {
+      rollBtn.disabled = isHistorical || !multiverse.canRollAny();
+      endBtn.disabled = isHistorical || !multiverse.canEndAny();
+  } else {
+      rollBtn.disabled = isHistorical || gs.phase!=='PLAY' || !isHumanTurn || gs.hasRolled || inRobberActions || inTradeActions || inDiscardActions || isWinning || gs.pendingRoads > 0;
+      endBtn.disabled = isHistorical || gs.phase!=='PLAY' || !isHumanTurn || !gs.hasRolled || inRobberActions || inTradeActions || inDiscardActions || isWinning || gs.pendingRoads > 0;
+  }
   
-  tradePanel.style.display = (gs.phase === 'PLAY' && isHumanTurn && !inRobberActions && !inDiscardActions && isTradingWithBank && !isWinning) ? 'flex' : 'none';
+  // Timeline navigation arrows: retired in the unified 5D view (pan/zoom + on-canvas chips
+  // replace them), so the whole overlay stays hidden whenever it is up.
+  const navPanel = document.getElementById('timeline-navigation');
+  if (navPanel) navPanel.style.display = 'none';
+
+  bankTradeBtn.disabled = isHistorical || !canTradeBank || gs.phase!=='PLAY' || !isHumanTurn || !gs.hasRolled || inRobberActions || isTradingWithBank || isProposingTrade || inDiscardActions || isWinning || gs.pendingRoads > 0;
+  tradeBtn.disabled = isHistorical || !canTradePlayer || gs.phase!=='PLAY' || !isHumanTurn || !gs.hasRolled || inRobberActions || isProposingTrade || isTradingWithBank || inDiscardActions || isWinning || gs.pendingRoads > 0;
+  
+  tradePanel.style.display = (!isHistorical && gs.phase === 'PLAY' && isHumanTurn && !inRobberActions && !inDiscardActions && isTradingWithBank && !isWinning) ? 'flex' : 'none';
   playerTradePanel.style.display = (gs.phase === 'PLAY' && isHumanTurn && !inRobberActions && !inDiscardActions && isProposingTrade && !isWinning) ? 'flex' : 'none';
   robberPanel.style.display = (gs.phase === 'PLAY' && isHumanTurn && gs.waitingToPickVictim && !isWinning) ? 'flex' : 'none';
   const humanInDiscard = gs.waitingForDiscards.includes(gameSync.localPlayerId) && !isOnlyBotsMode;
@@ -4950,7 +6576,7 @@ function loop() {
               victNameEl.innerText = "THE DESERT WINS!";
               victNameEl.style.color = "#f4a460";
               victNameEl.style.textShadow = "0 0 20px rgba(244, 164, 96, 0.5)";
-          } else if (gs.gameMode === 'Battle Royale') {
+          } else if (isBRMode(gs.gameMode)) {
               victNameEl.innerText = `${gs.winner.name.toUpperCase()} REACHED THE CENTER!`;
               victNameEl.style.color = "gold";
               victNameEl.style.textShadow = "0 0 20px rgba(255, 215, 0, 0.5)";
@@ -4964,7 +6590,7 @@ function loop() {
           turnCountEl.style.display = 'block';
           
           const graphContainer = document.getElementById('desert-graph-container');
-          if (gs.gameMode === 'Expanding Board (Experimental)' && gs.desertHistory && gs.desertHistory.length > 1) {
+          if (isExpMode(gs.gameMode) && gs.desertHistory && gs.desertHistory.length > 1) {
               graphContainer.style.display = 'flex';
               drawDesertGraph(gs.desertHistory);
           } else {

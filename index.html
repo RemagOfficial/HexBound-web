@@ -269,6 +269,51 @@
             100% { box-shadow: 0 0 10px rgba(241, 196, 15, 0.4); transform: translateX(-50%) scale(1); }
         }
 
+        /* 5D Multiverse HUD */
+        #mv-hud {
+            position: fixed;
+            top: 70px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 2500;
+            align-items: center;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 12px;
+            padding: 6px 16px;
+            background: rgba(20, 10, 40, 0.85);
+            border: 1px solid #5d3fd3;
+            border-radius: 20px;
+            color: #cbb8ff;
+            font-size: 12px;
+            font-weight: bold;
+            letter-spacing: 1px;
+            box-shadow: 0 0 18px rgba(93, 63, 211, 0.35);
+            pointer-events: auto;
+            max-width: 92vw;
+        }
+
+        #mv-hud button {
+            background: #5d3fd3;
+            color: #fff;
+            border: none;
+            border-radius: 12px;
+            padding: 4px 12px;
+            font-size: 11px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+
+        #viewTimelineBtn.mv-alert {
+            animation: mv-alert-pulse 1.2s infinite;
+        }
+
+        @keyframes mv-alert-pulse {
+            0% { box-shadow: 0 0 5px rgba(167, 139, 250, 0.4); }
+            50% { box-shadow: 0 0 22px rgba(167, 139, 250, 0.95); }
+            100% { box-shadow: 0 0 5px rgba(167, 139, 250, 0.4); }
+        }
+
         /* Toast Notification System */
         #toast-container {
             position: fixed;
@@ -475,7 +520,28 @@
                     <option value="Standard" selected>Standard</option>
                     <option value="Expanding Board (Experimental)">Expanding Board (Experimental)</option>
                     <option value="Battle Royale">Battle Royale</option>
+                    <option value="5D Multiverse">5D Multiverse (Temporal Strategy)</option>
+                    <option value="combo">Custom Combo (Mix Modes)</option>
                 </select>
+            </div>
+
+            <div id="comboOptionsSolo" style="display: none;">
+                <div class="option-group">
+                    <label style="color:#b98cff;">Combine Modes</label>
+                    <div style="display:flex; align-items:center; gap:8px; margin:4px 0;">
+                        <input type="checkbox" id="combo5DSolo">
+                        <label style="margin-bottom:0;">5D Multiverse <small style="color:#888;">(timelines split on 7s; win the majority of boards)</small></label>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px; margin:4px 0;">
+                        <input type="checkbox" id="comboBRSolo">
+                        <label style="margin-bottom:0;">Battle Royale <small style="color:#888;">(map shrinks; center wins the board)</small></label>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px; margin:4px 0;">
+                        <input type="checkbox" id="comboExpSolo">
+                        <label style="margin-bottom:0;">Expanding Board <small style="color:#888;">(map grows every rotation)</small></label>
+                    </div>
+                    <small style="color:#e0a0ff; font-size:11px; display:block; margin-top:6px;">Battle Royale and Expanding Board can't mix (shrink vs grow). With 5D active, its rules override: no hand-size discards and no dev cards.</small>
+                </div>
             </div>
 
             <div id="brOptionsSolo" style="display: none;">
@@ -537,12 +603,26 @@
                     <option value="Beginner">Beginner</option>
                     <option value="Skilled" selected>Skilled</option>
                     <option value="Master">Master</option>
+                    <option value="Multiverse Master">Multiverse Master (5D: always strikes across time)</option>
                 </select>
             </div>
 
             <div class="option-group">
                 <label>Win Points: <span id="winPointsValueSolo">10</span></label>
                 <input type="range" id="winPointsSolo" min="3" max="25" value="10">
+            </div>
+
+            <div id="fiveDOptionsSolo" style="display: none;">
+                <div class="option-group">
+                    <label>Timeline Split Chance: <span id="splitChanceValueSolo">50</span>%</label>
+                    <input type="range" id="splitChanceSolo" min="20" max="100" value="50">
+                    <small style="color:#aaa; font-size:11px;">Chance that a rolled 7 fractures its timeline into a new one (after the robber). Higher = more parallel boards.</small>
+                </div>
+                <div class="option-group">
+                    <label>Robber Chaos: <span id="robberChaosValueSolo">25</span>%</label>
+                    <input type="range" id="robberChaosSolo" min="0" max="100" value="25">
+                    <small style="color:#aaa; font-size:11px;">Chance a bot abandons its best target, jumps back to a random past TURN, and strikes the best board that existed on that turn. 0% = purely strategic, 100% = always chaotic.</small>
+                </div>
             </div>
 
             <div class="option-group" style="display: flex; align-items: center; gap: 10px;">
@@ -596,6 +676,7 @@
                     <option value="Standard" selected>Standard</option>
                     <option value="Expanding Board (Experimental)">Expanding Board (Experimental)</option>
                     <option value="Battle Royale">Battle Royale</option>
+                    <option value="5D Multiverse" disabled>5D Multiverse (Solo Only)</option>
                 </select>
             </div>
 
@@ -741,6 +822,15 @@
             <div id="turn-color-dot" style="width: 20px; height: 20px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 10px rgba(0,0,0,0.5);"></div>
             <span id="turn-text">WAITING FOR GAME...</span>
         </div>
+
+        <!-- 5D Multiverse Status Bar -->
+        <div id="mv-hud" style="display:none;">
+            <span id="mv-hud-text">🌌 5D MULTIVERSE</span>
+            <button id="nextPendingBtn" style="display:none;">Next Board ➜</button>
+            <div id="mv-hint" style="flex-basis:100%; font-weight:normal; font-size:12px; opacity:0.85; letter-spacing:0.3px; margin-top:2px;">
+                Curved ribbons are timelines &amp; splits · zoom into a glowing board to play it (dice above, ROLL / END below) · your boards wait for you — never auto-played
+            </div>
+        </div>
         
         <!-- Center-Screen Modals -->
         <div id="trade-panel" style="display:none; background: rgba(0,0,0,1.0); padding: 20px; border-radius: 12px; flex-direction: column; gap: 15px; width: 360px; border: 2px solid #f1c40f; box-shadow: 0 0 50px rgba(0,0,0,0.8);">
@@ -803,10 +893,37 @@
             <button id="confirmDiscardBtn" disabled style="background: #2ecc71; width: 100%; margin-top: 10px;">Confirm Discard</button>
         </div>
 
+        <!-- Timeline Tree Panel (5D Multiverse View) -->
+        <div id="timeline-tree-panel" style="display:none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,5,0.98); z-index: 3000; flex-direction: column; overflow: hidden; padding: 0;">
+            <div style="padding: 15px; border-bottom: 1px solid #333; display: flex; justify-content: space-between; align-items: center; background: #000; color: #fff;">
+                <h2 style="margin: 0; color: #5d3fd3; font-size: 1.5rem; letter-spacing: 2px; font-weight: bold; text-shadow: 0 0 10px #5d3fd3;">🌌 MULTIVERSE TIMELINES</h2>
+                <div style="display: flex; align-items: center; gap: 15px;">
+                    <div id="mv-stats" style="color: #666; font-size: 14px;"></div>
+                    <button id="mv-recenterBtn" style="background: #5d3fd3; padding: 8px 14px; font-size: 12px; border: none; border-radius: 4px; cursor: pointer; color: #fff; font-weight: bold;">⌖ Center on Live</button>
+                    <button id="closeTimelineBtn" style="background: #e74c3c; padding: 8px 20px; font-size: 14px; border: none; border-radius: 4px; cursor: pointer; color: #fff; font-weight: bold;">Return to Reality</button>
+                </div>
+            </div>
+            <div id="timeline-graph-container" style="flex: 1; position: relative; background: radial-gradient(circle, #0a0a2a, #000); cursor: grab; overflow: hidden; display: flex; align-items: center; justify-content: center;">
+                <canvas id="timelineGraphCanvas" style="width: 100%; height: 100%;"></canvas>
+            </div>
+            <div id="mv-winbar" style="padding: 8px 10px; background: rgba(93, 63, 211, 0.15); border-top: 1px solid #333; color: #cbb8ff; font-size: 13px; font-weight: bold; text-align: center;"></div>
+            <div style="padding: 10px; background: rgba(10,10,10,0.9); color: #888; font-size: 12px; text-align: center; border-top: 1px solid #222;">
+                Drag to pan • Scroll to zoom • Click a node to jump to that turn • Columns are shared global turns<br>
+                <span style="color:#a78bfa;">◈ purple outline = awaits your move</span> · <span style="color:#f1c40f;">⚡ = timeline split this turn</span> · <span style="color:#ffd700;">👑 ❄ = frozen (solved)</span>
+            </div>
+        </div>
+
         <div id="resource-picker-panel" style="display:none; background: rgba(30,30,30,0.95); padding: 20px; border-radius: 12px; border: 2px solid #3498db; width: 300px; box-shadow: 0 50px 100px rgba(0,0,0,0.5); flex-direction:column; align-items:center;">
           <div id="picker-title" style="font-weight:bold; font-size:16px; margin-bottom:15px; color:#3498db;">PICK RESOURCE</div>
           <div id="picker-controls" style="display:flex; flex-direction:column; gap:8px; width:100%;"></div>
           <button id="cancelPickerBtn" style="margin-top:15px; width:100%; background:#e74c3c;">Cancel</button>
+        </div>
+
+        <div id="timeline-navigation" style="display:none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 4000;">
+            <button id="nav-up" title="Previous Reality (Up)" style="position: absolute; top: 120px; left: 50%; transform: translateX(-50%); width: 60px; height: 40px; background: rgba(93, 63, 211, 0.6); border: 2px solid #5d3fd3; color: white; border-radius: 8px; font-size: 24px; cursor: pointer; pointer-events: auto; display: none; transition: all 0.2s; box-shadow: 0 0 15px rgba(93, 63, 211, 0.4);">▲</button>
+            <button id="nav-down" title="Next Reality (Down)" style="position: absolute; bottom: 150px; left: 50%; transform: translateX(-50%); width: 60px; height: 40px; background: rgba(93, 63, 211, 0.6); border: 2px solid #5d3fd3; color: white; border-radius: 8px; font-size: 24px; cursor: pointer; pointer-events: auto; display: none; transition: all 0.2s; box-shadow: 0 0 15px rgba(93, 63, 211, 0.4);">▼</button>
+            <button id="nav-left" title="Past Reality (Left)" style="position: absolute; top: 50%; left: 20px; transform: translateY(-50%); width: 40px; height: 60px; background: rgba(93, 63, 211, 0.6); border: 2px solid #5d3fd3; color: white; border-radius: 8px; font-size: 24px; cursor: pointer; pointer-events: auto; display: none; transition: all 0.2s; box-shadow: 0 0 15px rgba(93, 63, 211, 0.4);">◀</button>
+            <button id="nav-right" title="Future Reality (Right)" style="position: absolute; top: 50%; right: 20px; transform: translateY(-50%); width: 40px; height: 60px; background: rgba(93, 63, 211, 0.6); border: 2px solid #5d3fd3; color: white; border-radius: 8px; font-size: 24px; cursor: pointer; pointer-events: auto; display: none; transition: all 0.2s; box-shadow: 0 0 15px rgba(93, 63, 211, 0.4);">▶</button>
         </div>
 
         <div id="victory-panel" style="display:none; background: rgba(0,0,0,0.9); padding: 40px; border: 4px solid gold; border-radius: 20px; flex-direction: column; gap: 25px; align-items: center; box-shadow: 0 0 100px rgba(212, 175, 55, 0.4); z-index: 2000;">
@@ -837,12 +954,17 @@
                     <button id="tradeBtn" disabled style="background: #e67e22;">Trade Player</button>
                     <button id="buyDevBtn" disabled style="background: #9b59b6;">Buy Dev Card</button>
                     <button id="endBtn" disabled>End Turn</button>
+                    <button id="viewTimelineBtn" style="background: #5d3fd3; display: none;">View Timelines</button>
                     <button id="gameAbandonBtn" style="background: #e74c3c; display: none; font-size: 11px;">Abandon Game</button>
                     <button id="resetCamBtn" style="background: #7f8c8d; font-size: 11px;">Reset View</button>
                     
                     <div style="display: flex; align-items: center; gap: 5px; background: rgba(0,0,0,0.3); padding: 5px 8px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.2);">
                         <input type="checkbox" id="toggleDiceAnim" checked style="cursor: pointer;">
                         <label for="toggleDiceAnim" style="font-size: 10px; cursor: pointer; white-space: nowrap; margin: 0; user-select: none;">Dice Anim</label>
+                    </div>
+                    <div id="fullTreeToggleWrap" style="display: none; align-items: center; gap: 5px; background: rgba(0,0,0,0.3); padding: 5px 8px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.2);">
+                        <input type="checkbox" id="toggleFullTree" style="cursor: pointer;">
+                        <label for="toggleFullTree" style="font-size: 10px; cursor: pointer; white-space: nowrap; margin: 0; user-select: none;">Full Tree</label>
                     </div>
                 </div>
                 <div id="dev-card-container" style="display:flex; gap:5px; margin-top:5px; flex-wrap:wrap; justify-content:center;"></div>
@@ -884,6 +1006,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
     <script src="firebase-config.js"></script>
+    <script src="logic/fifthDimension.js"></script>
     <script src="main.js"></script>
 </body>
 </html>
